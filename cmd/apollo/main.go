@@ -416,13 +416,16 @@ func buildModelOptionsWithFetched(cfg config.Config, activeProvider, activeModel
 		modelSet[m] = true
 		models = append(models, m)
 	}
+	if len(fetched) > 0 {
+		for _, name := range fetched {
+			addModel(name)
+		}
+	} else {
+		for name := range cfg.Models {
+			addModel(name)
+		}
+	}
 	addModel(activeModel)
-	for name := range cfg.Models {
-		addModel(name)
-	}
-	for _, name := range fetched {
-		addModel(name)
-	}
 	sort.Strings(models)
 
 	providerSet := make(map[string]bool)

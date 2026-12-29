@@ -369,18 +369,28 @@ func TestFetchProviderModels(t *testing.T) {
 func TestBuildModelOptionsSortedAndIncludesActive(t *testing.T) {
 	cfg := config.Default()
 	cfg.Providers["tokenrouter"] = config.Provider{Type: "openai"}
-	cfg.Models["openai/gpt-6-luna-alt"] = config.ThinkingProfile{}
-	cfg.Models["deepseek/deepseek-v4.1-flash-1214"] = config.ThinkingProfile{}
-	cfg.Models["openai/gpt-6-luna"] = config.ThinkingProfile{}
+	cfg.Models["stale-model"] = config.ThinkingProfile{}
+	cfg.Models["cached-model"] = config.ThinkingProfile{}
 
-	options := buildModelOptions(cfg, "tokenrouter", "openai/gpt-6-luna")
-	if len(options) != 3 {
-		t.Fatalf("expected 3 model options, got %d: %+v", len(options), options)
+	options := buildModelOptionsWithFetched(cfg, "tokenrouter", "active-model", []string{"remote-model", "remote-model"})
+	want := []string{"active-model", "remote-model"}
+	if len(options) != len(want) {
+		t.Fatalf("expected %d live model options, got %d: %+v", len(want), len(options), options)
 	}
-	want := []string{"deepseek/deepseek-v4.1-flash-1214", "openai/gpt-6-luna", "openai/gpt-6-luna-alt"}
 	for i, model := range want {
 		if options[i].Model != model {
 			t.Fatalf("option %d = %q, want %q", i, options[i].Model, model)
+		}
+	}
+
+	options = buildModelOptionsWithFetched(cfg, "tokenrouter", "active-model", nil)
+	want = []string{"active-model", "cached-model", "stale-model"}
+	if len(options) != len(want) {
+		t.Fatalf("expected %d fallback model options, got %d: %+v", len(want), len(options), options)
+	}
+	for i, model := range want {
+		if options[i].Model != model {
+			t.Fatalf("fallback option %d = %q, want %q", i, options[i].Model, model)
 		}
 	}
 }
