@@ -360,7 +360,7 @@ func TestFetchProviderModels(t *testing.T) {
 		_, _ = w.Write([]byte(`{"data":[{"id":"remote-model"}]}`))
 	}))
 	defer s.Close()
-	got := fetchProviderModels(context.Background(), config.Provider{BaseURL: s.URL + "/v1", APIKey: "secret"})
+	got := fetchProviderModels(context.Background(), "", config.Provider{BaseURL: s.URL + "/v1", APIKey: "secret"})
 	if len(got) != 1 || got[0] != "remote-model" {
 		t.Fatalf("models=%v", got)
 	}

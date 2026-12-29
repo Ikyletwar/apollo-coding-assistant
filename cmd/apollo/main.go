@@ -13,6 +13,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -277,7 +278,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdinTTY bool, std
 		SessionTitle:     sess.Title,
 		ActiveProvider:   providerName,
 		ActiveModel:      model,
-		Models:           buildModelOptionsWithFetched(cfg, providerName, model, fetchProviderModels(ctx, cfg.Providers[providerName])),
+		Models:           buildModelOptionsWithFetched(cfg, providerName, model, fetchProviderModels(ctx, providerName, cfg.Providers[providerName])),
 		PermissionMode:   tools.ModeNormal,
 		ThinkingLevel:    provider.ThinkingNone,
 		MaxContextTokens: defaultMaxContextTokens,
@@ -344,9 +345,13 @@ func resolveActiveModel(cfg config.Config) (string, string, error) {
 	return providerName, model, nil
 }
 
-func fetchProviderModels(ctx context.Context, p config.Provider) []string {
+func fetchProviderModels(ctx context.Context, providerName string, p config.Provider) []string {
 	if strings.TrimSpace(p.BaseURL) == "" {
-		switch strings.ToLower(strings.TrimSpace(p.Type)) {
+		providerType := strings.ToLower(strings.TrimSpace(p.Type))
+		if providerType == "" {
+			providerType = strings.ToLower(strings.TrimSpace(providerName))
+		}
+		switch providerType {
 		case "openai":
 			p.BaseURL = "https://api.openai.com/v1"
 		case "openrouter":
@@ -366,8 +371,14 @@ func fetchProviderModels(ctx context.Context, p config.Provider) []string {
 	} else {
 		base += "/v1/models"
 	}
-	c, cancel := context.WithTimeout(ctx, 5*time.Second)
+	c, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
+	client := &http.Client{
+		Timeout: 15 * time.Second,
+		Transport: &http.Transport{
+			DialContext: (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
+		},
+	}
 	req, err := http.NewRequestWithContext(c, http.MethodGet, base, nil)
 	if err != nil {
 		return nil
@@ -376,7 +387,7 @@ func fetchProviderModels(ctx context.Context, p config.Provider) []string {
 	if p.APIKey != "" {
 		req.Header.Set("Authorization", "Bearer "+p.APIKey)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil
 	}
