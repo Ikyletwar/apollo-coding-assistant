@@ -1,0 +1,348 @@
+package tools
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"sync"
+
+	"github.com/apollo-cli/apollo/internal/provider"
+)
+
+const (
+	// MaxSubagentDepth restricts sub-agents to a single level (no nested task calls).
+	MaxSubagentDepth = 1
+	// MaxSubagentIterations caps reasoning+tool loop iterations per sub-agent run.
+	MaxSubagentIterations = 10
+)
+
+// SubagentMode defines the capability profile of a spawned sub-agent.
+type SubagentMode string
+
+const (
+	SubagentExplore SubagentMode = "explore"
+	SubagentWorker  SubagentMode = "worker"
+)
+
+func parseSubagentMode(raw string) (SubagentMode, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "explore":
+		return SubagentExplore, nil
+	case "worker":
+		return SubagentWorker, nil
+	default:
+		return "", fmt.Errorf("invalid subagent mode %q: expected \"explore\" or \"worker\"", raw)
+	}
+}
+
+// SubagentTurnRequest represents one model inference step inside a sub-agent.
+type SubagentTurnRequest struct {
+	Model        string
+	SystemPrompt string
+	Messages     []provider.Message
+	Tools        []provider.ToolSpec
+}
+
+// SubagentTurnResponse contains the model's output for a single sub-agent step.
+type SubagentTurnResponse struct {
+	Text      string
+	ToolCalls []provider.ToolCall
+}
+
+// SubagentRunner executes a single model turn for a sub-agent, optionally
+// targeting a dedicated subagent_model.
+type SubagentRunner interface {
+	RunTurn(ctx context.Context, req SubagentTurnRequest) (SubagentTurnResponse, error)
+}
+
+// TaskToolConfig configures the isolated single-level sub-agent tool.
+type TaskToolConfig struct {
+	Registry      *Registry
+	Runner        SubagentRunner
+	DefaultModel  string
+	SubagentModel string
+}
+
+// TaskTool spawns an isolated sub-agent (MaxDepth = 1, anti-recursion, max 10
+// iterations) supporting parallel invocations and "explore" or "worker" modes.
+type TaskTool struct {
+	registry      *Registry
+	runner        SubagentRunner
+	defaultModel  string
+	subagentModel string
+}
+
+// NewTaskTool constructs a TaskTool with safe defaults.
+func NewTaskTool(cfg TaskToolConfig) *TaskTool {
+	return &TaskTool{
+		registry:      cfg.Registry,
+		runner:        cfg.Runner,
+		defaultModel:  strings.TrimSpace(cfg.DefaultModel),
+		subagentModel: strings.TrimSpace(cfg.SubagentModel),
+	}
+}
+
+func (t *TaskTool) Spec() provider.ToolSpec {
+	return provider.ToolSpec{
+		Name:        "task",
+		Description: "Launch an isolated single-level sub-agent (max depth 1, anti-recursion, max 10 iterations) in \"explore\" (read-only) or \"worker\" (mutating with shared locks/snapshots/mode permissions) mode. Can be called in parallel for independent subtasks.",
+		Parameters: json.RawMessage(`{
+			"type": "object",
+			"properties": {
+				"prompt": {"type": "string", "description": "Focused task instructions for the sub-agent"},
+				"mode": {"type": "string", "enum": ["explore", "worker"], "description": "Sub-agent mode: \"explore\" (read-only, default) or \"worker\" (allows edits/commands per active permission mode)"},
+				"model": {"type": "string", "description": "Optional model override for this sub-agent"}
+			},
+			"required": ["prompt"]
+		}`),
+	}
+}
+
+type taskArgs struct {
+	Prompt string `json:"prompt"`
+	Mode   string `json:"mode"`
+	Model  string `json:"model"`
+}
+
+func (t *TaskTool) Execute(ctx context.Context, sess *SessionContext, args json.RawMessage) (ExecResult, error) {
+	if sess != nil && sess.Depth >= MaxSubagentDepth {
+		return ExecResult{
+			IsError: true,
+			Output:  fmt.Sprintf("sub-agent recursion blocked: current depth %d reached MaxDepth %d", sess.Depth, MaxSubagentDepth),
+		}, nil
+	}
+
+	var in taskArgs
+	if err := json.Unmarshal(args, &in); err != nil {
+		return ExecResult{IsError: true, Output: fmt.Sprintf("invalid arguments for task: %v", err)}, nil
+	}
+	promptText := strings.TrimSpace(in.Prompt)
+	if promptText == "" {
+		return ExecResult{IsError: true, Output: "prompt must not be empty"}, nil
+	}
+
+	subMode, err := parseSubagentMode(in.Mode)
+	if err != nil {
+		return ExecResult{IsError: true, Output: err.Error()}, nil
+	}
+
+	if t.runner == nil {
+		return ExecResult{IsError: true, Output: "sub-agent runner is not configured"}, nil
+	}
+	if t.registry == nil {
+		return ExecResult{IsError: true, Output: "tool registry is not configured"}, nil
+	}
+
+	model := strings.TrimSpace(in.Model)
+	if model == "" {
+		model = t.subagentModel
+	}
+	if model == "" {
+		model = t.defaultModel
+	}
+
+	childSess := newChildSubagentContext(sess)
+	allowedTools, allowedMap := t.selectSubagentTools(subMode)
+	sysPrompt := buildSubagentSystemPrompt(subMode, sess)
+
+	// Isolated conversation history per sub-agent invocation.
+	msgs := []provider.Message{
+		{Role: provider.RoleUser, Content: promptText},
+	}
+
+	for iter := 1; iter <= MaxSubagentIterations; iter++ {
+		if err := ctx.Err(); err != nil {
+			return ExecResult{
+				IsError: true,
+				Output:  fmt.Sprintf("sub-agent canceled at iteration %d: %v", iter, err),
+				Summary: fmt.Sprintf("Task (%s) canceled", subMode),
+			}, nil
+		}
+
+		resp, err := t.runner.RunTurn(ctx, SubagentTurnRequest{
+			Model:        model,
+			SystemPrompt: sysPrompt,
+			Messages:     cloneMessages(msgs),
+			Tools:        allowedTools,
+		})
+		if err != nil {
+			return ExecResult{
+				IsError: true,
+				Output:  fmt.Sprintf("sub-agent failed at iteration %d: %v", iter, err),
+				Summary: fmt.Sprintf("Task (%s) error", subMode),
+			}, nil
+		}
+
+		if len(resp.ToolCalls) == 0 {
+			finalText := strings.TrimSpace(resp.Text)
+			if finalText == "" {
+				finalText = "(sub-agent completed with no text output)"
+			}
+			return ExecResult{
+				Output:  finalText,
+				Summary: fmt.Sprintf("Task (%s, %d/%d iters)", subMode, iter, MaxSubagentIterations),
+			}, nil
+		}
+
+		msgs = append(msgs, provider.Message{
+			Role:      provider.RoleAssistant,
+			Content:   resp.Text,
+			ToolCalls: append([]provider.ToolCall(nil), resp.ToolCalls...),
+		})
+
+		results := t.executeToolCallsParallel(ctx, childSess, resp.ToolCalls, allowedMap)
+		msgs = append(msgs, provider.Message{
+			Role:        provider.RoleTool,
+			ToolResults: results,
+		})
+	}
+
+	return ExecResult{
+		IsError: true,
+		Output:  fmt.Sprintf("sub-agent reached maximum iteration limit (%d) without a final response", MaxSubagentIterations),
+		Summary: fmt.Sprintf("Task (%s) max %d iters", subMode, MaxSubagentIterations),
+	}, nil
+}
+
+func newChildSubagentContext(parent *SessionContext) *SessionContext {
+	if parent == nil {
+		return &SessionContext{
+			Mode:   ModeNormal,
+			Depth:  MaxSubagentDepth,
+			reads:  make(map[string]FileReadState),
+		}
+	}
+	return &SessionContext{
+		SessionID: parent.SessionID,
+		Turn:      parent.Turn,
+		Mode:      parent.getMode(),
+		Approve:   parent.Approve,
+		Snapshots: parent.Snapshots,
+		Depth:     parent.Depth + 1,
+		reads:     make(map[string]FileReadState),
+	}
+}
+
+func (t *TaskTool) selectSubagentTools(mode SubagentMode) ([]provider.ToolSpec, map[string]Tool) {
+	specs := t.registry.Specs()
+	allowed := make([]provider.ToolSpec, 0, len(specs))
+	allowedMap := make(map[string]Tool, len(specs))
+
+	for _, sp := range specs {
+		// Anti-recursion: sub-agents can never invoke task.
+		if sp.Name == "task" {
+			continue
+		}
+		if mode == SubagentExplore && !isExploreAllowedTool(sp.Name) {
+			continue
+		}
+		toolImpl, ok := t.registry.Get(sp.Name)
+		if !ok {
+			continue
+		}
+		allowed = append(allowed, sp)
+		allowedMap[sp.Name] = toolImpl
+	}
+	return allowed, allowedMap
+}
+
+func isExploreAllowedTool(name string) bool {
+	switch name {
+	case "read_file", "grep", "glob", "load_skill":
+		return true
+	default:
+		return false
+	}
+}
+
+func buildSubagentSystemPrompt(mode SubagentMode, parent *SessionContext) string {
+	activeMode := ModeNormal
+	if parent != nil {
+		activeMode = parent.getMode()
+	}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "You are an isolated Apollo sub-agent running in %q mode (depth %d/%d, max %d iterations).\n",
+		mode, MaxSubagentDepth, MaxSubagentDepth, MaxSubagentIterations)
+	sb.WriteString("- You cannot spawn further sub-agents.\n")
+	sb.WriteString("- Be concise, factual, and report exact file paths, findings, or edits.\n")
+	if mode == SubagentExplore {
+		sb.WriteString("- Explore mode is strictly read-only: inspect files/search and synthesize findings without modifying files or running mutating commands.\n")
+	} else {
+		fmt.Fprintf(&sb, "- Worker mode inherits parent permission mode %q; respect all path boundaries and approval rules.\n", activeMode)
+	}
+	return strings.TrimSpace(sb.String())
+}
+
+func (t *TaskTool) executeToolCallsParallel(
+	ctx context.Context,
+	childSess *SessionContext,
+	calls []provider.ToolCall,
+	allowedMap map[string]Tool,
+) []provider.ToolResult {
+	results := make([]provider.ToolResult, len(calls))
+	var wg sync.WaitGroup
+
+	for i, tc := range calls {
+		wg.Add(1)
+		go func(idx int, call provider.ToolCall) {
+			defer wg.Done()
+			if call.Name == "task" {
+				results[idx] = provider.ToolResult{
+					ToolCallID: call.ID,
+					Name:       call.Name,
+					Content:    "nested task calls are forbidden",
+					IsError:    true,
+				}
+				return
+			}
+			toolImpl, ok := allowedMap[call.Name]
+			if !ok {
+				results[idx] = provider.ToolResult{
+					ToolCallID: call.ID,
+					Name:       call.Name,
+					Content:    fmt.Sprintf("tool %q is not available in this sub-agent mode", call.Name),
+					IsError:    true,
+				}
+				return
+			}
+			res, err := toolImpl.Execute(ctx, childSess, call.Arguments)
+			if err != nil {
+				results[idx] = provider.ToolResult{
+					ToolCallID: call.ID,
+					Name:       call.Name,
+					Content:    fmt.Sprintf("tool error: %v", err),
+					IsError:    true,
+				}
+				return
+			}
+			results[idx] = provider.ToolResult{
+				ToolCallID: call.ID,
+				Name:       call.Name,
+				Content:    res.Output,
+				IsError:    res.IsError,
+			}
+		}(i, tc)
+	}
+
+	wg.Wait()
+	return results
+}
+
+func cloneMessages(in []provider.Message) []provider.Message {
+	out := make([]provider.Message, len(in))
+	for i, m := range in {
+		cp := m
+		if len(m.Thinking) > 0 {
+			cp.Thinking = append([]provider.ThinkingBlock(nil), m.Thinking...)
+		}
+		if len(m.ToolCalls) > 0 {
+			cp.ToolCalls = append([]provider.ToolCall(nil), m.ToolCalls...)
+		}
+		if len(m.ToolResults) > 0 {
+			cp.ToolResults = append([]provider.ToolResult(nil), m.ToolResults...)
+		}
+		out[i] = cp
+	}
+	return out
+}

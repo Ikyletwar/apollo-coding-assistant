@@ -1,0 +1,77 @@
+// Package mcp implements a token-efficient Model Context Protocol (MCP) client
+// supporting stdio and HTTP transports with lazy connection/loading and
+// stripped JSON schemas.
+package mcp
+
+import (
+	"context"
+	"encoding/json"
+	"time"
+)
+
+// Transport identifies how Apollo communicates with an MCP server.
+type Transport string
+
+const (
+	TransportStdio Transport = "stdio"
+	TransportHTTP  Transport = "http"
+)
+
+// ServerConfig defines a single external MCP server. Nothing is spawned or
+// dialed until on-demand discovery or tool execution is requested.
+type ServerConfig struct {
+	Name        string            `json:"name"`
+	Transport   Transport         `json:"transport"`
+	Command     string            `json:"command,omitempty"`      // stdio: executable path or name
+	Args        []string          `json:"args,omitempty"`         // stdio: command arguments
+	Env         map[string]string `json:"env,omitempty"`          // stdio: extra environment variables
+	Dir         string            `json:"dir,omitempty"`          // stdio: optional working directory
+	URL         string            `json:"url,omitempty"`          // http: MCP endpoint URL
+	Headers     map[string]string `json:"headers,omitempty"`      // http: static headers (e.g. Authorization)
+	TimeoutSec  int               `json:"timeout_sec,omitempty"`  // per-call timeout (default 30s)
+	Disabled    bool              `json:"disabled,omitempty"`     // skip server when true
+	MaxDescLen  int               `json:"max_desc_len,omitempty"` // stripped description cap (default 160)
+}
+
+func (c ServerConfig) effectiveTimeout() time.Duration {
+	if c.TimeoutSec > 0 {
+		return time.Duration(c.TimeoutSec) * time.Second
+	}
+	return 30 * time.Second
+}
+
+func (c ServerConfig) effectiveMaxDesc() int {
+	if c.MaxDescLen > 0 {
+		return c.MaxDescLen
+	}
+	return 160
+}
+
+// ToolSummary holds token-lean metadata and a stripped parameter schema for an
+// MCP tool. Full schema parsing is deferred until execution or explicit load.
+type ToolSummary struct {
+	Server         string          `json:"server"`
+	Name           string          `json:"name"`
+	QualifiedName  string          `json:"qualified_name"` // e.g. "mcp__<server>__<tool>"
+	Description    string          `json:"description"`
+	StrippedSchema json.RawMessage `json:"stripped_schema"`
+}
+
+// CallResult represents normalized output returned by an MCP tool call.
+type CallResult struct {
+	Content string `json:"content"`
+	IsError bool   `json:"is_error,omitempty"`
+}
+
+// Client abstracts lazy discovery and execution across configured MCP servers.
+type Client interface {
+	// ListTools lazily initializes/discovers tools from all enabled servers (or a
+	// single server if serverName is non-empty) using stripped schemas.
+	ListTools(ctx context.Context, serverName string) ([]ToolSummary, error)
+
+	// CallTool lazily connects to the target server if needed and executes toolName.
+	CallTool(ctx context.Context, serverName, toolName string, arguments json.RawMessage) (CallResult, error)
+
+	// Close terminates all active stdio subprocesses and releases resources.
+	Close() error
+}

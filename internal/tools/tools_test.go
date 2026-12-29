@@ -1,0 +1,401 @@
+package tools
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/apollo-cli/apollo/internal/db"
+)
+
+func setupWorkspace(t *testing.T) (string, *Boundary, *FileLockMap, *db.Store, *SessionContext) {
+	t.Helper()
+	root := t.TempDir()
+	boundary, err := NewBoundary(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	locks := NewFileLockMap()
+	store, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	if err := store.CreateSession("s1", "test"); err != nil {
+		t.Fatal(err)
+	}
+	sess := NewSessionContext("s1", 1, ModeYOLO, nil, store)
+	return root, boundary, locks, store, sess
+}
+
+func TestReadFileTruncationAndDedup(t *testing.T) {
+	root, boundary, locks, _, sess := setupWorkspace(t)
+	var b strings.Builder
+	for i := 1; i <= 520; i++ {
+		fmt.Fprintf(&b, "line %d\n", i)
+	}
+	target := filepath.Join(root, "big.txt")
+	if err := os.WriteFile(target, []byte(b.String()), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	tool := NewReadFileTool(boundary, locks)
+	res, err := tool.Execute(context.Background(), sess, json.RawMessage(`{"path":"big.txt"}`))
+	if err != nil || res.IsError {
+		t.Fatalf("unexpected error: err=%v res=%+v", err, res)
+	}
+	if !strings.Contains(res.Output, "1 | line 1") ||
+		!strings.Contains(res.Output, "500 | line 500") ||
+		!strings.Contains(res.Output, "Smart truncation") ||
+		strings.Contains(res.Output, "501 | line 501") {
+		t.Fatalf("unexpected truncated output:\n%s", res.Output)
+	}
+
+	// Identical repeated read must be deduplicated
+	res2, err := tool.Execute(context.Background(), sess, json.RawMessage(`{"path":"big.txt"}`))
+	if err != nil || res2.IsError {
+		t.Fatalf("unexpected error on second read: err=%v res=%+v", err, res2)
+	}
+	if !strings.Contains(res2.Output, "Deduplicated read") {
+		t.Fatalf("expected deduplicated read notice, got: %s", res2.Output)
+	}
+
+	// Offset beyond 500 reads remaining lines
+	res3, err := tool.Execute(context.Background(), sess, json.RawMessage(`{"path":"big.txt","offset":501,"limit":50}`))
+	if err != nil || res3.IsError {
+		t.Fatalf("unexpected error on offset read: err=%v res=%+v", err, res3)
+	}
+	if !strings.Contains(res3.Output, "501 | line 501") || !strings.Contains(res3.Output, "520 | line 520") {
+		t.Fatalf("unexpected tail lines:\n%s", res3.Output)
+	}
+}
+
+func TestWriteAndEditFileWithSnapshotAndDiff(t *testing.T) {
+	root, boundary, locks, store, sess := setupWorkspace(t)
+	writeTool := NewWriteFileTool(boundary, locks)
+	editTool := NewEditFileTool(boundary, locks)
+
+	// Write new file (snapshot records Exists=false)
+	wRes, err := writeTool.Execute(context.Background(), sess, json.RawMessage(`{"path":"app.go","content":"package main\n\nfunc main() {\n\tprintln(\"hi\")\n}\n"}`))
+	if err != nil || wRes.IsError {
+		t.Fatalf("write failed: err=%v res=%+v", err, wRes)
+	}
+
+	// Edit with non-unique match must fail
+	if err := os.WriteFile(filepath.Join(root, "dup.txt"), []byte("foo\nbar\nfoo\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	dupRes, err := editTool.Execute(context.Background(), sess, json.RawMessage(`{"path":"dup.txt","old_string":"foo","new_string":"baz"}`))
+	if err != nil || !dupRes.IsError || !strings.Contains(dupRes.Output, "matched 2 times") {
+		t.Fatalf("expected unique match failure, got err=%v res=%+v", err, dupRes)
+	}
+
+	// Edit app.go uniquely
+	eRes, err := editTool.Execute(context.Background(), sess, json.RawMessage(`{"path":"app.go","old_string":"println(\"hi\")","new_string":"println(\"apollo\")"}`))
+	if err != nil || eRes.IsError {
+		t.Fatalf("edit failed: err=%v res=%+v", err, eRes)
+	}
+	if !strings.Contains(eRes.Diff, "--- a/app.go") ||
+		!strings.Contains(eRes.Diff, "+++ b/app.go") ||
+		!strings.Contains(eRes.Diff, "-	println(\"hi\")") ||
+		!strings.Contains(eRes.Diff, "+	println(\"apollo\")") {
+		t.Fatalf("unexpected unified diff:\n%s", eRes.Diff)
+	}
+
+	// First snapshot for turn 1 must remain Exists=false (original pre-write state)
+	snaps, err := store.Snapshots("s1", 1)
+	if err != nil || len(snaps) != 1 || snaps[0].Path != "app.go" || snaps[0].Exists {
+		t.Fatalf("unexpected snapshots: %+v err=%v", snaps, err)
+	}
+}
+
+func TestConcurrentEditsWithPerFileMutex(t *testing.T) {
+	root, boundary, locks, _, sess := setupWorkspace(t)
+	var content strings.Builder
+	for i := 0; i < 10; i++ {
+		fmt.Fprintf(&content, "TOKEN_%d\n", i)
+	}
+	target := filepath.Join(root, "concurrent.txt")
+	if err := os.WriteFile(target, []byte(content.String()), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	editTool := NewEditFileTool(boundary, locks)
+	var wg sync.WaitGroup
+	errs := make(chan string, 10)
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			args := fmt.Sprintf(`{"path":"concurrent.txt","old_string":"TOKEN_%d","new_string":"DONE_%d"}`, idx, idx)
+			res, err := editTool.Execute(context.Background(), sess, json.RawMessage(args))
+			if err != nil {
+				errs <- err.Error()
+			} else if res.IsError {
+				errs <- res.Output
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Fatalf("concurrent edit failed: %s", e)
+	}
+
+	finalData, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 10; i++ {
+		if !strings.Contains(string(finalData), fmt.Sprintf("DONE_%d", i)) {
+			t.Fatalf("missing DONE_%d in concurrent output:\n%s", i, string(finalData))
+		}
+	}
+}
+
+func TestPermissionModesAndBoundary(t *testing.T) {
+	root, boundary, locks, _, _ := setupWorkspace(t)
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("outside"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(root, "escape.txt")
+	if err := os.Symlink(outsideFile, linkPath); err != nil {
+		t.Fatal(err)
+	}
+
+	writeTool := NewWriteFileTool(boundary, locks)
+
+	// Plan mode blocks normal files but allows .apollo/plan.md
+	planSess := NewSessionContext("s1", 1, ModePlan, nil, nil)
+	if res, _ := writeTool.Execute(context.Background(), planSess, json.RawMessage(`{"path":"main.go","content":"x"}`)); !res.IsError {
+		t.Fatal("plan mode must block writing main.go")
+	}
+	if res, _ := writeTool.Execute(context.Background(), planSess, json.RawMessage(`{"path":".apollo/plan.md","content":"# Plan"}`)); res.IsError {
+		t.Fatalf("plan mode should allow .apollo/plan.md, got %s", res.Output)
+	}
+
+	// Normal mode requires approval
+	var asked bool
+	normalSess := NewSessionContext("s1", 1, ModeNormal, func(_ context.Context, req ApprovalRequest) (bool, error) {
+		asked = true
+		return false, nil
+	}, nil)
+	if res, _ := writeTool.Execute(context.Background(), normalSess, json.RawMessage(`{"path":"a.txt","content":"1"}`)); !res.IsError || !asked {
+		t.Fatalf("normal mode must request approval and honor denial: asked=%v res=%+v", asked, res)
+	}
+
+	// YOLO mode blocks symlink escaping outside project root without approval
+	yoloSess := NewSessionContext("s1", 1, ModeYOLO, nil, nil)
+	if res, _ := writeTool.Execute(context.Background(), yoloSess, json.RawMessage(`{"path":"escape.txt","content":"bad"}`)); !res.IsError {
+		t.Fatal("YOLO mode must require approval for symlink outside project root")
+	}
+
+	// Admin mode allows writing outside project root
+	adminSess := NewSessionContext("s1", 1, ModeAdmin, nil, nil)
+	if res, _ := writeTool.Execute(context.Background(), adminSess, json.RawMessage(`{"path":"escape.txt","content":"ok"}`)); res.IsError {
+		t.Fatalf("admin mode should permit outside write, got %s", res.Output)
+	}
+}
+
+func TestGrepGlobAndLoadSkill(t *testing.T) {
+	root, boundary, locks, _, sess := setupWorkspace(t)
+	if err := os.WriteFile(filepath.Join(root, ".gitignore"), []byte("ignored.log\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "node_modules", "pkg"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "node_modules", "pkg", "a.js"), []byte("NEEDLE"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "ignored.log"), []byte("NEEDLE"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "bin.dat"), []byte{0, 1, 2, 'N', 'E', 'E', 'D', 'L', 'E'}, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "pkg"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "pkg", "service.go"), []byte("package pkg\n// NEEDLE here\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Test fallback glob
+	globTool := NewGlobTool(boundary)
+	gRes, err := globTool.Execute(context.Background(), sess, json.RawMessage(`{"pattern":"**/*.go"}`))
+	if err != nil || gRes.IsError || !strings.Contains(gRes.Output, "pkg/service.go") {
+		t.Fatalf("unexpected glob result: err=%v res=%+v", err, gRes)
+	}
+
+	// Test grep pure-Go walk ignores node_modules, .gitignore, and binary files
+	grepTool := NewGrepTool(boundary)
+	matches, _, err := grepTool.walkGrep(context.Background(), boundary.Root(), grepArgs{Pattern: "NEEDLE"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(matches) != 1 || !strings.Contains(matches[0], "pkg/service.go:2:") {
+		t.Fatalf("unexpected grep matches: %v", matches)
+	}
+
+	// Test load_skill
+	globalDir := t.TempDir()
+	skillDir := filepath.Join(globalDir, "skills", "deploy")
+	if err := os.MkdirAll(skillDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("---\nname: deploy\ndescription: Deploy guide\n---\nRun make install."), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	reg, err := NewDefaultPhase4Registry(boundary, locks, globalDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reg.Specs()) != 6 {
+		t.Fatalf("expected 6 phase 4 tools registered, got %d", len(reg.Specs()))
+	}
+	skTool, ok := reg.Get("load_skill")
+	if !ok {
+		t.Fatal("load_skill not registered")
+	}
+	skRes, err := skTool.Execute(context.Background(), sess, json.RawMessage(`{"name":"deploy"}`))
+	if err != nil || skRes.IsError || !strings.Contains(skRes.Output, "Run make install.") {
+		t.Fatalf("unexpected load_skill result: err=%v res=%+v", err, skRes)
+	}
+}
+
+func TestBashTruncationTimeoutAndProcessGroup(t *testing.T) {
+	_, boundary, locks, _, sess := setupWorkspace(t)
+	bashTool := NewBashTool(boundary)
+
+	// Head+tail truncation when output > 300 lines
+	cmdArgs := `{"command":"i=1; while [ $i -le 360 ]; do echo LINE_$i; i=$((i+1)); done"}`
+	res, err := bashTool.Execute(context.Background(), sess, json.RawMessage(cmdArgs))
+	if err != nil || res.IsError {
+		t.Fatalf("bash output test failed: err=%v res=%+v", err, res)
+	}
+	if !strings.Contains(res.Output, "LINE_1") ||
+		!strings.Contains(res.Output, "LINE_150") ||
+		!strings.Contains(res.Output, "LINE_211") ||
+		!strings.Contains(res.Output, "LINE_360") ||
+		!strings.Contains(res.Output, "60 lines truncated via head+tail") {
+		t.Fatalf("unexpected head+tail truncation output:\n%s", res.Output)
+	}
+	if strings.Contains(res.Output, "LINE_180") {
+		t.Fatalf("middle line should have been truncated:\n%s", res.Output)
+	}
+
+	// Timeout + process group cleanup so background child process does not hang
+	pidFile := filepath.Join(t.TempDir(), "child.pid")
+	rawReq, err := json.Marshal(bashArgs{
+		Command:    fmt.Sprintf("(sleep 30 & echo $! > %q; wait)", pidFile),
+		TimeoutSec: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	tRes, err := bashTool.Execute(context.Background(), sess, rawReq)
+	elapsed := time.Since(start)
+	if err != nil || !tRes.IsError || !strings.Contains(tRes.Output, "timed out after 1s") {
+		t.Fatalf("expected timeout error, got err=%v res=%+v", err, tRes)
+	}
+	if elapsed > 4*time.Second {
+		t.Fatalf("timeout took too long (%v); process group may not have been killed", elapsed)
+	}
+
+	// Verify child PID is dead after process group SIGKILL
+	pidBytes, readErr := os.ReadFile(pidFile)
+	if readErr == nil {
+		var childPID int
+		if _, scanErr := fmt.Sscanf(strings.TrimSpace(string(pidBytes)), "%d", &childPID); scanErr == nil && childPID > 1 {
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				if _, statErr := os.Stat(fmt.Sprintf("/proc/%d", childPID)); os.IsNotExist(statErr) {
+					break
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			if _, statErr := os.Stat(fmt.Sprintf("/proc/%d", childPID)); !os.IsNotExist(statErr) {
+				t.Fatalf("background child process %d survived process group kill", childPID)
+			}
+		}
+	}
+
+	// Verify Phase 5 default registry registers 7 tools including bash
+	reg5, err := NewDefaultPhase5Registry(boundary, locks, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reg5.Specs()) != 7 {
+		t.Fatalf("expected 7 phase 5 tools, got %d", len(reg5.Specs()))
+	}
+}
+
+func TestBashFourModeGuardrails(t *testing.T) {
+	_, boundary, _, _, _ := setupWorkspace(t)
+	outsideDir := t.TempDir()
+	bashTool := NewBashTool(boundary)
+
+	// Plan mode: safe read-only allowed, mutating or outside blocked
+	planSess := NewSessionContext("s1", 1, ModePlan, nil, nil)
+	if res, _ := bashTool.Execute(context.Background(), planSess, json.RawMessage(`{"command":"pwd"}`)); res.IsError {
+		t.Fatalf("expected read-only command allowed in plan mode, got %s", res.Output)
+	}
+	if res, _ := bashTool.Execute(context.Background(), planSess, json.RawMessage(`{"command":"touch newfile.txt"}`)); !res.IsError {
+		t.Fatal("expected mutating command blocked in plan mode")
+	}
+	if res, _ := bashTool.Execute(context.Background(), planSess, json.RawMessage(fmt.Sprintf(`{"command":"ls","workdir":%q}`, outsideDir))); !res.IsError {
+		t.Fatal("expected outside workdir blocked in plan mode")
+	}
+
+	// Normal mode: prompts every command
+	var normalPrompts int
+	normalSess := NewSessionContext("s1", 1, ModeNormal, func(_ context.Context, req ApprovalRequest) (bool, error) {
+		normalPrompts++
+		return true, nil
+	}, nil)
+	if res, _ := bashTool.Execute(context.Background(), normalSess, json.RawMessage(`{"command":"echo ok"}`)); res.IsError || normalPrompts != 1 {
+		t.Fatalf("expected normal mode to prompt once and succeed, prompts=%d res=%+v", normalPrompts, res)
+	}
+
+	// YOLO mode: auto-allows normal commands in project, prompts on delete or outside workdir, blocks fatal commands
+	var yoloPrompts int
+	var lastDestructive bool
+	yoloSess := NewSessionContext("s1", 1, ModeYOLO, func(_ context.Context, req ApprovalRequest) (bool, error) {
+		yoloPrompts++
+		lastDestructive = req.Destructive
+		return false, nil
+	}, nil)
+	if res, _ := bashTool.Execute(context.Background(), yoloSess, json.RawMessage(`{"command":"echo yolo"}`)); res.IsError || yoloPrompts != 0 {
+		t.Fatalf("expected non-destructive command auto-allowed in YOLO, prompts=%d res=%+v", yoloPrompts, res)
+	}
+	if res, _ := bashTool.Execute(context.Background(), yoloSess, json.RawMessage(`{"command":"rm -f temp.txt"}`)); !res.IsError || yoloPrompts != 1 || !lastDestructive {
+		t.Fatalf("expected delete command in YOLO to prompt with Destructive=true, prompts=%d dest=%v res=%+v", yoloPrompts, lastDestructive, res)
+	}
+	if res, _ := bashTool.Execute(context.Background(), yoloSess, json.RawMessage(`{"command":"find . -name 'tmp*' -type f -delete   "}`)); !res.IsError || yoloPrompts != 2 || !lastDestructive {
+		t.Fatalf("expected find -delete command in YOLO to prompt with Destructive=true, prompts=%d dest=%v res=%+v", yoloPrompts, lastDestructive, res)
+	}
+	if res, _ := bashTool.Execute(context.Background(), yoloSess, json.RawMessage(`{"command":"sudo ls"}`)); !res.IsError {
+		t.Fatal("expected fatal command blocked in YOLO mode")
+	}
+	if res, _ := bashTool.Execute(context.Background(), yoloSess, json.RawMessage(fmt.Sprintf(`{"command":"pwd","workdir":%q}`, outsideDir))); !res.IsError || yoloPrompts != 3 {
+		t.Fatalf("expected outside workdir in YOLO to prompt, prompts=%d res=%+v", yoloPrompts, res)
+	}
+
+	// Admin mode: bypasses outside workdir & delete confirmation
+	adminSess := NewSessionContext("s1", 1, ModeAdmin, nil, nil)
+	if res, _ := bashTool.Execute(context.Background(), adminSess, json.RawMessage(fmt.Sprintf(`{"command":"pwd","workdir":%q}`, outsideDir))); res.IsError {
+		t.Fatalf("expected admin mode to allow outside workdir, got %s", res.Output)
+	}
+}

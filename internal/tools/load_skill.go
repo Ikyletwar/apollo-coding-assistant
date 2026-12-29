@@ -1,0 +1,187 @@
+package tools
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"sync"
+
+	"github.com/apollo-cli/apollo/internal/prompt"
+	"github.com/apollo-cli/apollo/internal/provider"
+)
+
+// LoadSkillTool loads the full instructions of a discovered SKILL.md on demand.
+type LoadSkillTool struct {
+	globalDir   string
+	projectRoot string
+}
+
+// NewLoadSkillTool creates a LoadSkillTool resolving global (~/.config/apollo/skills)
+// and project (.apollo/skills) skills.
+func NewLoadSkillTool(globalDir, projectRoot string) *LoadSkillTool {
+	return &LoadSkillTool{
+		globalDir:   globalDir,
+		projectRoot: projectRoot,
+	}
+}
+
+func (t *LoadSkillTool) Spec() provider.ToolSpec {
+	return provider.ToolSpec{
+		Name:        "load_skill",
+		Description: "Load the complete instructions of a named skill (SKILL.md) on demand when a task matches its description.",
+		Parameters: json.RawMessage(`{
+			"type": "object",
+			"properties": {
+				"name": {"type": "string", "description": "Exact skill name from the Available Skills list"}
+			},
+			"required": ["name"]
+		}`),
+	}
+}
+
+type loadSkillArgs struct {
+	Name string `json:"name"`
+}
+
+func (t *LoadSkillTool) Execute(_ context.Context, _ *SessionContext, args json.RawMessage) (ExecResult, error) {
+	var in loadSkillArgs
+	if err := json.Unmarshal(args, &in); err != nil {
+		return ExecResult{IsError: true, Output: fmt.Sprintf("invalid arguments for load_skill: %v", err)}, nil
+	}
+	name := strings.TrimSpace(in.Name)
+	if name == "" {
+		return ExecResult{IsError: true, Output: "skill name must not be empty"}, nil
+	}
+
+	sk, err := prompt.LoadSkill(t.globalDir, t.projectRoot, name)
+	if err != nil {
+		return ExecResult{IsError: true, Output: err.Error()}, nil
+	}
+
+	out := fmt.Sprintf("# Skill: %s (%s)\n\n%s", sk.Name, sk.Scope, strings.TrimSpace(sk.Body))
+	return ExecResult{
+		Output:  out,
+		Summary: fmt.Sprintf("Loaded skill %q (%s)", sk.Name, sk.Scope),
+	}, nil
+}
+
+// Registry stores named tools safely for lookup and schema export.
+type Registry struct {
+	mu    sync.RWMutex
+	order []string
+	tools map[string]Tool
+}
+
+// NewRegistry creates an empty tool registry.
+func NewRegistry() *Registry {
+	return &Registry{
+		tools: make(map[string]Tool),
+	}
+}
+
+// Register adds or replaces a tool by its Spec().Name.
+func (r *Registry) Register(t Tool) error {
+	if t == nil {
+		return fmt.Errorf("tool must not be nil")
+	}
+	spec := t.Spec()
+	name := strings.TrimSpace(spec.Name)
+	if name == "" {
+		return fmt.Errorf("tool name must not be empty")
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, exists := r.tools[name]; !exists {
+		r.order = append(r.order, name)
+	}
+	r.tools[name] = t
+	return nil
+}
+
+// Get returns a tool by name if registered.
+func (r *Registry) Get(name string) (Tool, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	t, ok := r.tools[name]
+	return t, ok
+}
+
+// Specs returns all registered tool specifications in registration order.
+func (r *Registry) Specs() []provider.ToolSpec {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]provider.ToolSpec, 0, len(r.order))
+	for _, name := range r.order {
+		if t, ok := r.tools[name]; ok {
+			out = append(out, t.Spec())
+		}
+	}
+	return out
+}
+
+// NewDefaultPhase4Registry builds a Registry pre-populated with read_file,
+// write_file, edit_file, grep, glob, and load_skill.
+func NewDefaultPhase4Registry(boundary *Boundary, locks *FileLockMap, globalDir string) (*Registry, error) {
+	if boundary == nil {
+		return nil, fmt.Errorf("boundary is required")
+	}
+	if locks == nil {
+		locks = NewFileLockMap()
+	}
+
+	reg := NewRegistry()
+	for _, t := range []Tool{
+		NewReadFileTool(boundary, locks),
+		NewWriteFileTool(boundary, locks),
+		NewEditFileTool(boundary, locks),
+		NewGrepTool(boundary),
+		NewGlobTool(boundary),
+		NewLoadSkillTool(globalDir, boundary.Root()),
+	} {
+		if err := reg.Register(t); err != nil {
+			return nil, err
+		}
+	}
+	return reg, nil
+}
+
+// NewDefaultPhase5Registry builds a Registry pre-populated with the Phase 4
+// tools plus the bash execution tool.
+func NewDefaultPhase5Registry(boundary *Boundary, locks *FileLockMap, globalDir string) (*Registry, error) {
+	reg, err := NewDefaultPhase4Registry(boundary, locks, globalDir)
+	if err != nil {
+		return nil, err
+	}
+	if err := reg.Register(NewBashTool(boundary)); err != nil {
+		return nil, err
+	}
+	return reg, nil
+}
+
+// NewDefaultPhase6Registry builds a Registry pre-populated with Phase 5 tools
+// plus the single-level sub-agent task tool.
+func NewDefaultPhase6Registry(
+	boundary *Boundary,
+	locks *FileLockMap,
+	globalDir string,
+	runner SubagentRunner,
+	defaultModel string,
+	subagentModel string,
+) (*Registry, error) {
+	reg, err := NewDefaultPhase5Registry(boundary, locks, globalDir)
+	if err != nil {
+		return nil, err
+	}
+	taskTool := NewTaskTool(TaskToolConfig{
+		Registry:      reg,
+		Runner:        runner,
+		DefaultModel:  defaultModel,
+		SubagentModel: subagentModel,
+	})
+	if err := reg.Register(taskTool); err != nil {
+		return nil, err
+	}
+	return reg, nil
+}
