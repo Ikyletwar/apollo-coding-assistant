@@ -70,6 +70,8 @@ func handleSlashCommand(ctx context.Context, raw string, m *Model) (SlashActionO
 		return cmdInit(ctx, m)
 	case "/skills":
 		return cmdSkills(m, rest)
+	case "/mcp":
+		return cmdMCP(ctx, m, rest)
 	case "/setup":
 		return SlashActionOutcome{Handled: true, Notice: m.formatSetupReport()}, nil
 	case "/sessions":

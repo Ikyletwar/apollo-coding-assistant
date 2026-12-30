@@ -24,9 +24,11 @@ Coding agent berbasis terminal (Go, `CGO_ENABLED=0`) dengan paket library `inter
 5. **CLI (`cmd/apollo/main.go`)** — `run` memuat config, me-resolve provider/model aktif (auto-pilih bila tunggal), membuka `sessions.db`, me-resolve sesi (`--session`/`--continue`/baru), menyusun system prompt + skill, merangkai tool registry + compaction completer + subagent runner provider-backed, lalu: mode headless mencetak output akhir ke stdout; mode interaktif menjalankan `tui.Run` (sesi dilanjutkan lewat `Model.LoadSession`). Prompt headless dapat berasal dari `-p`, stdin pipa, atau gabungan keduanya.
 6. **MCP (`internal/mcp`)** — `DefaultClient` berdiri sendiri (lazy connect, `StripSchema`); belum ada jembatan ke tool registry atau agent.
 
+MCP kini dikonfigurasi melalui `mcp_servers`, tersedia sebagai tool agent dengan permission mode, dan dapat diperiksa lewat `/mcp`.
+
 ## Belum Diimplementasikan (Sisi Kode)
 
-- Tool `mcp` yang membungkus `internal/mcp.Client` ke `tools.Registry`.
+- Dynamic external plugins, lifecycle hooks (`before_bash`, `after_edit`), Markdown custom commands, `/reload` (Fase 11 / `Plan_v1.1.md`).
 - Dynamic external plugins, lifecycle hooks (`before_bash`, `after_edit`), Markdown custom commands, `/reload` (Fase 11 / `Plan_v1.1.md`).
 - `self_source_dir`, `/rebuild` test-gated, atomic swap + `syscall.Exec` hot-restart (Fase 12 / `Plan_v1.1.md`).
 

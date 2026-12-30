@@ -33,6 +33,7 @@ func DefaultSlashCommands() []SlashCommandMeta {
 		{Name: "/pin", Usage: "/pin <note> | /pin list | /pin clear", Description: "Manage pinned session instructions"},
 		{Name: "/init", Usage: "/init", Description: "Generate project AGENT.md"},
 		{Name: "/skills", Usage: "/skills", Description: "List available SKILL.md skills"},
+		{Name: "/mcp", Usage: "/mcp [list|tools [server]]", Description: "List MCP servers or available tools"},
 		{Name: "/setup", Usage: "/setup", Description: "Configure provider and API settings"},
 		{Name: "/sessions", Usage: "/sessions", Description: "Resume a saved SQLite session"},
 		{Name: "/new", Usage: "/new", Description: "Start a fresh session (alias /clear)"},

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/apollo-cli/apollo/internal/mcp"
 	"github.com/apollo-cli/apollo/internal/prompt"
 	"github.com/apollo-cli/apollo/internal/provider"
 )
@@ -182,6 +183,20 @@ func NewDefaultPhase6Registry(
 	})
 	if err := reg.Register(taskTool); err != nil {
 		return nil, err
+	}
+	return reg, nil
+}
+
+// NewDefaultPhase6WithMCPRegistry builds the Phase 6 registry and optionally registers MCP.
+func NewDefaultPhase6WithMCPRegistry(boundary *Boundary, locks *FileLockMap, globalDir string, runner SubagentRunner, defaultModel, subagentModel string, client mcp.Client) (*Registry, error) {
+	reg, err := NewDefaultPhase6Registry(boundary, locks, globalDir, runner, defaultModel, subagentModel)
+	if err != nil {
+		return nil, err
+	}
+	if client != nil {
+		if err := reg.Register(NewMCPTool(client)); err != nil {
+			return nil, err
+		}
 	}
 	return reg, nil
 }

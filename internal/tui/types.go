@@ -9,6 +9,7 @@ import (
 	"github.com/apollo-cli/apollo/internal/agent"
 	"github.com/apollo-cli/apollo/internal/config"
 	"github.com/apollo-cli/apollo/internal/db"
+	"github.com/apollo-cli/apollo/internal/mcp"
 	"github.com/apollo-cli/apollo/internal/provider"
 	"github.com/apollo-cli/apollo/internal/tools"
 )
@@ -33,6 +34,7 @@ type Options struct {
 	Queue            *agent.PromptQueue
 	Store            *db.Store
 	Config           config.Config
+	MCPClient        mcp.Client
 	ProjectRoot      string
 	GlobalConfigDir  string
 	SessionID        string

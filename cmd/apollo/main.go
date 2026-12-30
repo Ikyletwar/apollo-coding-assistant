@@ -27,6 +27,7 @@ import (
 	"github.com/apollo-cli/apollo/internal/agent"
 	"github.com/apollo-cli/apollo/internal/config"
 	"github.com/apollo-cli/apollo/internal/db"
+	"github.com/apollo-cli/apollo/internal/mcp"
 	"github.com/apollo-cli/apollo/internal/prompt"
 	"github.com/apollo-cli/apollo/internal/provider"
 	"github.com/apollo-cli/apollo/internal/tools"
@@ -190,14 +191,21 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdinTTY bool, std
 		return 1
 	}
 	locks := tools.NewFileLockMap()
+	mcpServers := make([]mcp.ServerConfig, 0, len(cfg.MCPServers))
+	for name, s := range cfg.MCPServers {
+		mcpServers = append(mcpServers, mcp.ServerConfig{Name: name, Transport: mcp.Transport(s.Type), Command: s.Command, Args: s.Args, Env: s.Env, Dir: s.Dir, URL: s.URL, Headers: s.Headers, TimeoutSec: s.TimeoutSec, Disabled: s.Disabled, MaxDescLen: s.MaxDescLen})
+	}
+	mcpClient := mcp.NewClient(mcpServers, nil)
+	defer mcpClient.Close()
 	runner := &providerSubagentRunner{prov: prov, defaultModel: model}
-	registry, err := tools.NewDefaultPhase6Registry(
+	registry, err := tools.NewDefaultPhase6WithMCPRegistry(
 		boundary,
 		locks,
 		globalDir,
 		runner,
 		model,
 		cfg.SubagentModel,
+		mcpClient,
 	)
 	if err != nil {
 		fmt.Fprintf(stderr, "apollo: register tools: %v\n", err)
@@ -272,6 +280,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdinTTY bool, std
 		Queue:            queue,
 		Store:            store,
 		Config:           cfg,
+		MCPClient:        mcpClient,
 		ProjectRoot:      projectRoot,
 		GlobalConfigDir:  globalDir,
 		SessionID:        sess.ID,

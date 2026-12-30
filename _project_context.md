@@ -9,6 +9,8 @@ Apollo/
 │   └── skills
 │       └── browser-control
 │           └── SKILL.md
+├── assets
+│   └── screenshots
 ├── cmd
 │   └── apollo
 │       ├── main.go
@@ -73,13 +75,44 @@ Apollo/
 ├── go.sum
 ├── Makefile
 ├── Plan.md
-└── Plan_v1.1.md
+├── Plan_v1.1.md
+└── README.md
 ```
 
 ## Codebase Files
 
 <file path=".gitignore">
+# Go build artifacts
 /apollo
+/bin/
+/dist/
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Go and test outputs
+*.test
+*.out
+coverage*
+
+# Editors and operating systems
+.idea/
+.vscode/
+.DS_Store
+
+# Python tooling/cache (if used by scripts)
+__pycache__/
+*.py[cod]
+
+# Node tooling/cache (if used by scripts)
+node_modules/
+
+# Local application data
+*.db
+*.db-shm
+*.db-wal
 
 </file>
 
@@ -589,6 +622,74 @@ Baca @ARCHITECTURE.md, @BUILD_PROGRESS.md, dan @Plan_v1.1.md. Kerjakan FASE 12 s
 
 </file>
 
+<file path="README.md">
+# Apollo
+
+Apollo is a terminal-based AI coding assistant written in Go. It brings an interactive, Bubble Tea-powered interface together with provider integrations, project-aware tools, and persistent session support.
+
+## Tech stack
+
+- Go 1.24.4
+- Bubble Tea, Bubbles, and Lipgloss for the terminal UI
+- Glamour for Markdown rendering
+- SQLite (modernc.org/sqlite) for local persistence
+- Anthropic and OpenAI-compatible model provider integrations
+
+## Features
+
+- Interactive terminal user interface and headless prompt mode
+- Provider abstraction supporting Anthropic and OpenAI-compatible APIs
+- Project tools, configuration, and session persistence
+- MCP client support
+
+## UI screenshots
+
+| Apollo terminal interface | Apollo interface |
+|---|---|
+| ![Apollo screenshot 1](assets/screenshots/Screenshot%202026-12-30%20at%2007.06.30.png) | ![Apollo screenshot 2](assets/screenshots/Screenshot%202026-12-30%20at%2007.06.34.png) |
+| ![Apollo screenshot 3](assets/screenshots/Screenshot%202026-12-30%20at%2007.06.46.png) | ![Apollo screenshot 4](assets/screenshots/Screenshot%202026-12-30%20at%2007.07.00.png) |
+
+## Installation
+
+Requirements: Go 1.24.4 or newer and a POSIX-compatible shell.
+
+```sh
+git clone https://github.com/apollo-cli/apollo.git
+cd apollo
+make build
+```
+
+The executable is generated as `./apollo`. To install it to `~/.local/bin`:
+
+```sh
+make install
+```
+
+## Usage
+
+Run the interactive application:
+
+```sh
+./apollo
+```
+
+Run a headless prompt:
+
+```sh
+./apollo -p "Explain this project"
+```
+
+Run the test suite and static checks:
+
+```sh
+make test
+make vet
+```
+
+Provider credentials and application settings should be configured using Apollo's configuration facilities before requesting model-backed operations.
+
+</file>
+
 <file path=".opencode/skills/browser-control/SKILL.md">
 ---
 name: browser-control
@@ -656,6 +757,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -920,7 +1022,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdinTTY bool, std
 		SessionTitle:     sess.Title,
 		ActiveProvider:   providerName,
 		ActiveModel:      model,
-		Models:           buildModelOptionsWithFetched(cfg, providerName, model, fetchProviderModels(ctx, cfg.Providers[providerName])),
+		Models:           buildModelOptionsWithFetched(cfg, providerName, model, fetchProviderModels(ctx, providerName, cfg.Providers[providerName])),
 		PermissionMode:   tools.ModeNormal,
 		ThinkingLevel:    provider.ThinkingNone,
 		MaxContextTokens: defaultMaxContextTokens,
@@ -987,7 +1089,23 @@ func resolveActiveModel(cfg config.Config) (string, string, error) {
 	return providerName, model, nil
 }
 
-func fetchProviderModels(ctx context.Context, p config.Provider) []string {
+func fetchProviderModels(ctx context.Context, providerName string, p config.Provider) []string {
+	if strings.TrimSpace(p.BaseURL) == "" {
+		providerType := strings.ToLower(strings.TrimSpace(p.Type))
+		if providerType == "" {
+			providerType = strings.ToLower(strings.TrimSpace(providerName))
+		}
+		switch providerType {
+		case "openai":
+			p.BaseURL = "https://api.openai.com/v1"
+		case "openrouter":
+			p.BaseURL = "https://openrouter.ai/api/v1"
+		case "anthropic":
+			p.BaseURL = "https://api.anthropic.com/v1"
+		case "ollama":
+			p.BaseURL = "http://localhost:11434/v1"
+		}
+	}
 	if strings.TrimSpace(p.BaseURL) == "" {
 		return nil
 	}
@@ -997,16 +1115,23 @@ func fetchProviderModels(ctx context.Context, p config.Provider) []string {
 	} else {
 		base += "/v1/models"
 	}
-	c, cancel := context.WithTimeout(ctx, 5*time.Second)
+	c, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
+	client := &http.Client{
+		Timeout: 15 * time.Second,
+		Transport: &http.Transport{
+			DialContext: (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
+		},
+	}
 	req, err := http.NewRequestWithContext(c, http.MethodGet, base, nil)
 	if err != nil {
 		return nil
 	}
+	req.Header.Set("Accept", "application/json")
 	if p.APIKey != "" {
 		req.Header.Set("Authorization", "Bearer "+p.APIKey)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil
 	}
@@ -1046,13 +1171,16 @@ func buildModelOptionsWithFetched(cfg config.Config, activeProvider, activeModel
 		modelSet[m] = true
 		models = append(models, m)
 	}
+	if len(fetched) > 0 {
+		for _, name := range fetched {
+			addModel(name)
+		}
+	} else {
+		for name := range cfg.Models {
+			addModel(name)
+		}
+	}
 	addModel(activeModel)
-	for name := range cfg.Models {
-		addModel(name)
-	}
-	for _, name := range fetched {
-		addModel(name)
-	}
 	sort.Strings(models)
 
 	providerSet := make(map[string]bool)
@@ -1749,13 +1877,13 @@ func TestResolveActiveModelAutoSelectsSingleProviderAndModel(t *testing.T) {
 
 func TestFetchProviderModels(t *testing.T) {
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/models" || r.Header.Get("Authorization") != "Bearer secret" {
+		if r.URL.Path != "/v1/models" || r.Header.Get("Authorization") != "Bearer secret" || r.Header.Get("Accept") != "application/json" {
 			t.Errorf("unexpected request: %s %q", r.URL.Path, r.Header.Get("Authorization"))
 		}
 		_, _ = w.Write([]byte(`{"data":[{"id":"remote-model"}]}`))
 	}))
 	defer s.Close()
-	got := fetchProviderModels(context.Background(), config.Provider{BaseURL: s.URL + "/v1", APIKey: "secret"})
+	got := fetchProviderModels(context.Background(), "", config.Provider{BaseURL: s.URL + "/v1", APIKey: "secret"})
 	if len(got) != 1 || got[0] != "remote-model" {
 		t.Fatalf("models=%v", got)
 	}
@@ -1764,18 +1892,28 @@ func TestFetchProviderModels(t *testing.T) {
 func TestBuildModelOptionsSortedAndIncludesActive(t *testing.T) {
 	cfg := config.Default()
 	cfg.Providers["tokenrouter"] = config.Provider{Type: "openai"}
-	cfg.Models["openai/gpt-6-luna-alt"] = config.ThinkingProfile{}
-	cfg.Models["deepseek/deepseek-v4.1-flash-1214"] = config.ThinkingProfile{}
-	cfg.Models["openai/gpt-6-luna"] = config.ThinkingProfile{}
+	cfg.Models["stale-model"] = config.ThinkingProfile{}
+	cfg.Models["cached-model"] = config.ThinkingProfile{}
 
-	options := buildModelOptions(cfg, "tokenrouter", "openai/gpt-6-luna")
-	if len(options) != 3 {
-		t.Fatalf("expected 3 model options, got %d: %+v", len(options), options)
+	options := buildModelOptionsWithFetched(cfg, "tokenrouter", "active-model", []string{"remote-model", "remote-model"})
+	want := []string{"active-model", "remote-model"}
+	if len(options) != len(want) {
+		t.Fatalf("expected %d live model options, got %d: %+v", len(want), len(options), options)
 	}
-	want := []string{"deepseek/deepseek-v4.1-flash-1214", "openai/gpt-6-luna", "openai/gpt-6-luna-alt"}
 	for i, model := range want {
 		if options[i].Model != model {
 			t.Fatalf("option %d = %q, want %q", i, options[i].Model, model)
+		}
+	}
+
+	options = buildModelOptionsWithFetched(cfg, "tokenrouter", "active-model", nil)
+	want = []string{"active-model", "cached-model", "stale-model"}
+	if len(options) != len(want) {
+		t.Fatalf("expected %d fallback model options, got %d: %+v", len(want), len(options), options)
+	}
+	for i, model := range want {
+		if options[i].Model != model {
+			t.Fatalf("fallback option %d = %q, want %q", i, options[i].Model, model)
 		}
 	}
 }
@@ -6266,7 +6404,11 @@ func DetectThinkingCapabilities(model string, profile config.ThinkingProfile) []
 	case strings.Contains(m, "claude-3-7"),
 		strings.Contains(m, "claude-sonnet-4"),
 		strings.Contains(m, "claude-opus-4"),
-		strings.Contains(m, "claude-haiku-4"):
+		strings.Contains(m, "claude-haiku-4"),
+		strings.Contains(m, "claude-opus-5"),
+		strings.Contains(m, "claude-sonnet-5"),
+		strings.Contains(m, "claude-haiku-5"),
+		strings.Contains(m, "claude-5"): 
 		return []ThinkingLevel{ThinkingNone, ThinkingLow, ThinkingMedium, ThinkingHigh, ThinkingMax}
 	case strings.HasPrefix(m, "o1"),
 		strings.HasPrefix(m, "o3"),
@@ -7060,6 +7202,13 @@ func TestThinkingAutoDetectAndOverride(t *testing.T) {
 	levels := DetectThinkingCapabilities("claude-sonnet-4-20250514", config.ThinkingProfile{})
 	if len(levels) != 5 || levels[len(levels)-1] != ThinkingMax {
 		t.Fatalf("unexpected claude thinking levels: %v", levels)
+	}
+
+	for _, model := range []string{"anthropic/claude-opus-5.6", "claude-sonnet-5", "claude-haiku-5", "claude-5"} {
+		got := DetectThinkingCapabilities(model, config.ThinkingProfile{})
+		if len(got) != 5 || got[len(got)-1] != ThinkingMax {
+			t.Errorf("%s: unexpected thinking levels: %v", model, got)
+		}
 	}
 
 	oLevels := DetectThinkingCapabilities("o3-mini", config.ThinkingProfile{})
@@ -15023,6 +15172,7 @@ func minInt(a, b int) int {
 	}
 	return b
 }
+
 
 </file>
 

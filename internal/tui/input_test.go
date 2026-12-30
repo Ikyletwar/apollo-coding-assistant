@@ -295,6 +295,13 @@ func TestThinkCommandOpensAutoDetectedPicker(t *testing.T) {
 	}
 }
 
+func lastNoticeText(m *Model) string {
+	if m == nil || len(m.blocks) == 0 {
+		return ""
+	}
+	return m.blocks[len(m.blocks)-1].Content
+}
+
 func TestThinkPickerHonorsConfigLimitedModel(t *testing.T) {
 	cfg := config.Default()
 	cfg.Models["openai/gpt-6-luna"] = config.ThinkingProfile{ThinkingLevels: []string{"none"}}

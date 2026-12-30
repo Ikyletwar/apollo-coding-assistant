@@ -16,6 +16,7 @@ type Config struct {
 	SubagentModel string                     `json:"subagent_model,omitempty"`
 	Providers     map[string]Provider        `json:"providers,omitempty"`
 	Models        map[string]ThinkingProfile `json:"models,omitempty"`
+	MCPServers    map[string]MCPServer       `json:"mcp_servers,omitempty"`
 }
 
 // Provider describes a built-in or custom API endpoint. Type is the adapter
@@ -24,6 +25,20 @@ type Provider struct {
 	Type    string `json:"type,omitempty"`
 	BaseURL string `json:"base_url,omitempty"`
 	APIKey  string `json:"api_key,omitempty"`
+}
+
+// MCPServer describes a configured MCP server.
+type MCPServer struct {
+	Type       string            `json:"type,omitempty"`
+	Command    string            `json:"command,omitempty"`
+	Args       []string          `json:"args,omitempty"`
+	Env        map[string]string `json:"env,omitempty"`
+	Dir        string            `json:"dir,omitempty"`
+	URL        string            `json:"url,omitempty"`
+	Headers    map[string]string `json:"headers,omitempty"`
+	TimeoutSec int               `json:"timeout_sec,omitempty"`
+	Disabled   bool              `json:"disabled,omitempty"`
+	MaxDescLen int               `json:"max_desc_len,omitempty"`
 }
 
 // ThinkingProfile overrides reasoning capabilities for a model ID.
@@ -35,7 +50,7 @@ type ThinkingProfile struct {
 
 // Default returns an empty, usable configuration without embedded credentials.
 func Default() Config {
-	return Config{Providers: map[string]Provider{}, Models: map[string]ThinkingProfile{}}
+	return Config{Providers: map[string]Provider{}, Models: map[string]ThinkingProfile{}, MCPServers: map[string]MCPServer{}}
 }
 
 // Load loads $XDG_CONFIG_HOME/apollo/config.json, or ~/.config/apollo/config.json.
