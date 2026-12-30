@@ -1,1 +1,31 @@
+# Go build artifacts
 /apollo
+/bin/
+/dist/
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Go and test outputs
+*.test
+*.out
+coverage*
+
+# Editors and operating systems
+.idea/
+.vscode/
+.DS_Store
+
+# Python tooling/cache (if used by scripts)
+__pycache__/
+*.py[cod]
+
+# Node tooling/cache (if used by scripts)
+node_modules/
+
+# Local application data
+*.db
+*.db-shm
+*.db-wal
