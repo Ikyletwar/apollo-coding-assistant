@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -325,5 +326,139 @@ func TestExponentialBackoffRetryAndHybridTokens(t *testing.T) {
 	u := counter.Record(req, out, "", nil)
 	if !u.Estimated || u.InputTokens <= 0 || u.OutputTokens <= 0 {
 		t.Fatalf("expected estimated token fallback, got %+v", u)
+	}
+}
+
+func TestModelCapabilitiesSelectionAndMaxTokenResolution(t *testing.T) {
+	caps := ResolveModelCapabilities("m", config.ThinkingProfile{
+		ContextWindow:   64000,
+		MaxOutputTokens: 2048,
+		API:             "responses",
+	}, 128000, 4096)
+	if caps.ContextWindow != 64000 || caps.MaxOutputTokens != 2048 || caps.API != "responses" || !caps.SupportsTools || !caps.SupportsStream {
+		t.Fatalf("unexpected explicit capabilities: %+v", caps)
+	}
+	fallback := ResolveModelCapabilities("m", config.ThinkingProfile{}, 32000, 1024)
+	if fallback.ContextWindow != 32000 || fallback.MaxOutputTokens != 1024 {
+		t.Fatalf("unexpected fallback capabilities: %+v", fallback)
+	}
+	disabled := false
+	off := ResolveModelCapabilities("m", config.ThinkingProfile{SupportsTools: &disabled, SupportsStreaming: &disabled}, 0, 0)
+	if off.SupportsTools || off.SupportsStream || off.ContextWindow != 128000 {
+		t.Fatalf("unexpected disabled capabilities: %+v", off)
+	}
+
+	var gotMax atomic.Int64
+	var gotPath atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath.Store(r.URL.Path)
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if v, ok := body["max_tokens"].(float64); ok {
+			gotMax.Store(int64(v))
+		} else if v, ok := body["max_output_tokens"].(float64); ok {
+			gotMax.Store(int64(v))
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		if r.URL.Path == "/v1/responses" {
+			fmt.Fprintln(w, `data: {"type":"response.output_text.delta","delta":"ok"}`)
+			fmt.Fprintln(w)
+			fmt.Fprintln(w, `data: {"type":"response.completed","response":{}}`)
+			fmt.Fprintln(w)
+			return
+		}
+		fmt.Fprintln(w, `data: {"choices":[{"delta":{"content":"ok"}}]}`)
+		fmt.Fprintln(w)
+		fmt.Fprintln(w, `data: [DONE]`)
+		fmt.Fprintln(w)
+	}))
+	defer srv.Close()
+
+	p := NewOpenAIProvider("openai", srv.URL+"/v1", "k", srv.Client())
+	req := ChatRequest{
+		Model:           "gpt-4o",
+		Messages:        []Message{{Role: RoleUser, Content: "hi"}},
+		MaxTokens:       1000,
+		ThinkingProfile: config.ThinkingProfile{MaxOutputTokens: 123},
+	}
+	ch, err := p.ChatStream(context.Background(), req)
+	if err != nil {
+		t.Fatalf("ChatStream: %v", err)
+	}
+	for range ch {
+	}
+	if gotMax.Load() != 123 || gotPath.Load() != "/v1/chat/completions" {
+		t.Fatalf("chat request max=%d path=%v", gotMax.Load(), gotPath.Load())
+	}
+
+	// Explicit responses API selection must route accordingly and honor output cap.
+	gotMax.Store(0)
+	req.API = "responses"
+	req.ThinkingProfile.MaxOutputTokens = 77
+	ch, err = p.ChatStream(context.Background(), req)
+	if err != nil {
+		t.Fatalf("responses ChatStream: %v", err)
+	}
+	for range ch {
+	}
+	if gotPath.Load() != "/v1/responses" || gotMax.Load() != 77 {
+		t.Fatalf("responses request path=%v max=%d", gotPath.Load(), gotMax.Load())
+	}
+
+	// Unsupported API/capabilities must produce typed errors before network I/O.
+	for _, tc := range []struct {
+		name string
+		req  ChatRequest
+		cap  string
+	}{
+		{"wrong api", ChatRequest{Model: "gpt-4o", API: "messages"}, "api"},
+		{"no streaming", ChatRequest{Model: "gpt-4o", ThinkingProfile: config.ThinkingProfile{SupportsStreaming: &disabled}}, "streaming"},
+		{"no tools", ChatRequest{Model: "gpt-4o", Tools: []ToolSpec{{Name: "t"}}, ThinkingProfile: config.ThinkingProfile{SupportsTools: &disabled}}, "tools"},
+	} {
+		if _, err := p.ChatStream(context.Background(), tc.req); err == nil {
+			t.Fatalf("%s: expected error", tc.name)
+		} else {
+			var uce *UnsupportedCapabilityError
+			if !errors.As(err, &uce) || uce.Capability != tc.cap {
+				t.Fatalf("%s: expected UnsupportedCapabilityError(%s), got %v", tc.name, tc.cap, err)
+			}
+		}
+	}
+
+	// Anthropic adapter resolves max_tokens from the model profile too.
+	var anthMax atomic.Int64
+	anthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if v, ok := body["max_tokens"].(float64); ok {
+			anthMax.Store(int64(v))
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer anthSrv.Close()
+	ap := NewAnthropicProvider("anthropic", anthSrv.URL+"/v1", "k", anthSrv.Client())
+	anthReq := ChatRequest{
+		Model:           "claude-sonnet",
+		Messages:        []Message{{Role: RoleUser, Content: "hi"}},
+		MaxTokens:       4000,
+		ThinkingProfile: config.ThinkingProfile{MaxOutputTokens: 321, API: "messages"},
+	}
+	ach, err := ap.ChatStream(context.Background(), anthReq)
+	if err != nil {
+		t.Fatalf("anthropic ChatStream: %v", err)
+	}
+	for range ach {
+	}
+	if anthMax.Load() != 321 {
+		t.Fatalf("anthropic max_tokens=%d want 321", anthMax.Load())
+	}
+	if _, err := ap.ChatStream(context.Background(), ChatRequest{Model: "claude", API: "responses"}); err == nil {
+		t.Fatal("expected anthropic unsupported api error")
+	} else {
+		var uce *UnsupportedCapabilityError
+		if !errors.As(err, &uce) || uce.Capability != "api" {
+			t.Fatalf("expected api capability error, got %v", err)
+		}
 	}
 }

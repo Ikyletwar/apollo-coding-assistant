@@ -137,3 +137,128 @@ func TestMemoryStoreConstraints(t *testing.T) {
 		t.Fatalf("delete pin: %v %v", pins, err)
 	}
 }
+
+func TestDeleteSessionCleanupTitleAndDeleteAll(t *testing.T) {
+	s, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for _, id := range []string{"a", "b"} {
+		if err := s.CreateSession(id, "New session"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.AddMessage(id, 1, "user", "hello "+id); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.AddPin(id, "pin "+id); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SaveSnapshot(Snapshot{SessionID: id, Turn: 1, Path: "f.txt", Exists: false}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SaveCompaction(CompactionState{SessionID: id, Summary: "sum", ThroughMessageID: 1, MessagesJSON: "[]"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.UpdateSessionTitle("a", "Renamed"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.GetSession("a"); err != nil || got.Title != "Renamed" {
+		t.Fatalf("title update: session=%+v err=%v", got, err)
+	}
+	if err := s.UpdateSessionTitle("missing", "x"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("expected sql.ErrNoRows for missing title target, got %v", err)
+	}
+
+	if err := s.DeleteSession("a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.GetSession("a"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("session a still exists: %v", err)
+	}
+	if msgs, err := s.Messages("a"); err != nil || len(msgs) != 0 {
+		t.Fatalf("messages not deleted: %+v %v", msgs, err)
+	}
+	if pins, err := s.Pins("a"); err != nil || len(pins) != 0 {
+		t.Fatalf("pins not deleted: %+v %v", pins, err)
+	}
+	if snaps, err := s.Snapshots("a", 1); err != nil || len(snaps) != 0 {
+		t.Fatalf("snapshots not deleted: %+v %v", snaps, err)
+	}
+	if _, err := s.LoadCompaction("a"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("compaction state not deleted: %v", err)
+	}
+
+	// Session b must be untouched by deleting a.
+	if _, err := s.GetSession("b"); err != nil {
+		t.Fatalf("sibling session b affected: %v", err)
+	}
+	count, err := s.DeleteAllSessions()
+	if err != nil || count != 1 {
+		t.Fatalf("DeleteAllSessions count=%d err=%v", count, err)
+	}
+	if sessions, err := s.ListSessions(); err != nil || len(sessions) != 0 {
+		t.Fatalf("sessions remain after delete-all: %+v %v", sessions, err)
+	}
+	if msgs, _ := s.Messages("b"); len(msgs) != 0 {
+		t.Fatalf("messages remain after delete-all: %+v", msgs)
+	}
+	if pins, _ := s.Pins("b"); len(pins) != 0 {
+		t.Fatalf("pins remain after delete-all: %+v", pins)
+	}
+	if snaps, _ := s.Snapshots("b", 1); len(snaps) != 0 {
+		t.Fatalf("snapshots remain after delete-all: %+v", snaps)
+	}
+	if _, err := s.LoadCompaction("b"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("compaction state remains after delete-all: %v", err)
+	}
+	count, err = s.DeleteAllSessions()
+	if err != nil || count != 0 {
+		t.Fatalf("empty delete-all count=%d err=%v", count, err)
+	}
+}
+
+func TestOpenMigratesLegacyMessagesSchema(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy.db")
+	legacy, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const legacySchema = `
+CREATE TABLE sessions (id TEXT PRIMARY KEY NOT NULL, title TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));
+CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, turn INTEGER NOT NULL CHECK(turn >= 0), role TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));
+CREATE TABLE pins (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, content TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));
+CREATE TABLE file_snapshots (session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, turn INTEGER NOT NULL CHECK(turn >= 0), path TEXT NOT NULL, file_exists INTEGER NOT NULL CHECK(file_exists IN (0,1)), mode INTEGER NOT NULL, content BLOB NOT NULL, PRIMARY KEY(session_id,turn,path));
+INSERT INTO sessions(id,title) VALUES ('legacy','Legacy chat');
+INSERT INTO messages(session_id,turn,role,content) VALUES ('legacy',1,'user','old question'),('legacy',1,'assistant','old answer');
+`
+	if _, err := legacy.Exec(legacySchema); err != nil {
+		_ = legacy.Close()
+		t.Fatal(err)
+	}
+	if err := legacy.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	msgs, err := store.Messages("legacy")
+	if err != nil || len(msgs) != 2 || msgs[0].Content != "old question" || msgs[1].Content != "old answer" {
+		t.Fatalf("legacy messages not readable after migration: %+v err=%v", msgs, err)
+	}
+	if msgs[0].Metadata != "" || msgs[1].Metadata != "" {
+		t.Fatalf("legacy messages received unexpected metadata: %+v", msgs)
+	}
+	if err := store.SaveCompaction(CompactionState{SessionID: "legacy", Summary: "s", ThroughMessageID: 2, MessagesJSON: "[]"}); err != nil {
+		t.Fatalf("session_state not created during migration: %v", err)
+	}
+	if err := store.DeleteSession("legacy"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.GetSession("legacy"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("legacy session remained after delete: %v", err)
+	}
+}

@@ -44,6 +44,8 @@ type ApprovalRequest struct {
 	ToolName    string
 	Path        string
 	Summary     string
+	Preview     string
+	Diff        string
 	Destructive bool
 }
 
@@ -190,5 +192,6 @@ type ExecResult struct {
 	Summary     string
 	Diff        string
 	IsError     bool
+	Mutated     bool
 	MutatedPath string
 }

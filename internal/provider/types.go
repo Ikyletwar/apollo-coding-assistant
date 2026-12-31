@@ -5,6 +5,7 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 
 	"github.com/apollo-cli/apollo/internal/config"
@@ -106,7 +107,25 @@ type ChatRequest struct {
 	ThinkingProfile config.ThinkingProfile
 	MaxTokens       int
 	Temperature     *float64
-	UseResponsesAPI bool // Optional explicit override for OpenAI /v1/responses
+	API             string // Optional explicit API selector (e.g. responses, chat_completions, messages)
+	UseResponsesAPI bool   // Optional explicit override for OpenAI /v1/responses
+}
+
+// UnsupportedCapabilityError reports a requested provider/model capability
+// that is not supported by the selected endpoint or model configuration.
+type UnsupportedCapabilityError struct {
+	Provider   string
+	Model      string
+	Capability string
+	Detail     string
+}
+
+func (e *UnsupportedCapabilityError) Error() string {
+	msg := fmt.Sprintf("unsupported capability %q for provider %q model %q", e.Capability, e.Provider, e.Model)
+	if e.Detail != "" {
+		msg += ": " + e.Detail
+	}
+	return msg
 }
 
 // StreamEventType discriminates incremental events emitted by ChatStream.

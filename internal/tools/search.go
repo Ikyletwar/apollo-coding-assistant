@@ -223,7 +223,10 @@ func (t *GrepTool) runRipgrep(ctx context.Context, rgPath, searchRoot string, in
 	cmdArgs = append(cmdArgs, "--", in.Pattern, searchRoot)
 
 	cmd := exec.CommandContext(runCtx, rgPath, cmdArgs...)
-	var stdout bytes.Buffer
+	// Cap raw ripgrep output before scanning so a broad pattern cannot
+	// materialize unbounded memory.
+	var stdout cappedBuffer
+	stdout.maxBytes = maxSearchBytes * 2
 	cmd.Stdout = &stdout
 	if err := cmd.Run(); err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() == 1 {
@@ -233,8 +236,8 @@ func (t *GrepTool) runRipgrep(ctx context.Context, rgPath, searchRoot string, in
 	}
 
 	var lines []string
-	truncated := false
-	scanner := bufio.NewScanner(&stdout)
+	truncated := stdout.notice
+	scanner := bufio.NewScanner(strings.NewReader(stdout.String()))
 	scanner.Buffer(make([]byte, 0, 64*1024), 512*1024)
 	for scanner.Scan() {
 		line := scanner.Text()

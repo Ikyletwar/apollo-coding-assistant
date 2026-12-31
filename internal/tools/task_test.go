@@ -87,6 +87,9 @@ func TestSubagentExploreVsWorkerAndSharedLocksSnapshots(t *testing.T) {
 	if err != nil || res.IsError || !strings.Contains(res.Output, "explored note.txt read-only") {
 		t.Fatalf("explore sub-agent failed: err=%v res=%+v", err, res)
 	}
+	if res.Mutated {
+		t.Fatalf("explore sub-agent must not be marked mutated: %+v", res)
+	}
 	if _, statErr := os.Stat(filepath.Join(root, "blocked.txt")); !os.IsNotExist(statErr) {
 		t.Fatal("explore mode created blocked.txt on disk")
 	}

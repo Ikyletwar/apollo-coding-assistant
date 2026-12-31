@@ -35,6 +35,7 @@ type SlashActionOutcome struct {
 	NewThinking   provider.ThinkingLevel
 	UsedTokens    int
 	MaxTokens     int
+	RefreshModels bool
 	OpenPicker    PickerKind
 	PickerItems   []PickerItem
 	PendingAdmin  bool
@@ -88,6 +89,10 @@ type Model struct {
 	pickerCursor int
 	pendingAdmin bool
 
+	sessionDeleteID    string
+	sessionDeleteLabel string
+	sessionDeleteAll   bool
+
 	approvalQueue []ApprovalPrompt
 
 	projectFiles []string
@@ -105,6 +110,9 @@ type Model struct {
 	lastCtrlC    time.Time
 	now          func() time.Time
 	quitting     bool
+
+	refreshingModels  bool
+	lastModelsRefresh time.Time
 }
 
 // NewModel initializes the TUI model with alternate-screen components.
@@ -129,13 +137,30 @@ func NewModel(opts Options, slashHandler ...SlashHandler) *Model {
 	}
 
 	maxCtx := opts.MaxContextTokens
+	initialModel := strings.TrimSpace(opts.ActiveModel)
+	if initialModel == "" {
+		initialModel = strings.TrimSpace(opts.Config.Model)
+	}
+	if cfgCtx := opts.Config.EffectiveContextWindow(initialModel, maxCtx); cfgCtx > 0 {
+		maxCtx = cfgCtx
+	}
 	if maxCtx <= 0 {
 		maxCtx = 128000
 	}
 
 	ta := textarea.New()
-	ta.Placeholder = "Ask Apollo... (@file, /command; Enter send/queue, Shift+Tab mode, Ctrl+P model, Alt+T think, Ctrl+O expand)"
+	ta.Placeholder = "Ask anything…  @ files · / commands"
 	ta.Prompt = "› "
+	ta.FocusedStyle.Prompt = lipgloss.NewStyle().Foreground(colAccent).Bold(true)
+	ta.BlurredStyle.Prompt = lipgloss.NewStyle().Foreground(colDim)
+	ta.FocusedStyle.Placeholder = lipgloss.NewStyle().Foreground(colDim).Italic(true)
+	ta.BlurredStyle.Placeholder = lipgloss.NewStyle().Foreground(colDim)
+	ta.FocusedStyle.Text = lipgloss.NewStyle().Foreground(colText)
+	ta.BlurredStyle.Text = lipgloss.NewStyle().Foreground(colText)
+	ta.FocusedStyle.Base = lipgloss.NewStyle().Foreground(colText)
+	ta.BlurredStyle.Base = lipgloss.NewStyle().Foreground(colText)
+	ta.FocusedStyle.CursorLine = lipgloss.NewStyle()
+	ta.BlurredStyle.CursorLine = lipgloss.NewStyle()
 	// Show the prompt marker only on the first visual line; continuation and
 	// wrapped lines are indented to align with the text.
 	ta.SetPromptFunc(2, func(lineIdx int) string {
@@ -202,15 +227,25 @@ func NewModel(opts Options, slashHandler ...SlashHandler) *Model {
 	return m
 }
 
-// Init starts initial background file scan for @file autocomplete.
+// Init starts initial background file scan for @file autocomplete and, when
+// configured, an initial provider model catalog refresh.
 func (m *Model) Init() tea.Cmd {
 	root := m.opts.ProjectRoot
-	return tea.Batch(
+	cmds := []tea.Cmd{
 		textarea.Blink,
 		func() tea.Msg {
 			return ProjectFilesLoadedMsg{Files: CollectProjectFiles(root, 300)}
 		},
-	)
+	}
+	if m.opts.RefreshModels != nil {
+		if cmd := m.refreshModelsCmd(false); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+		if cmd := m.modelsRefreshTickCmd(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	}
+	return tea.Batch(cmds...)
 }
 
 // SetProjectFiles updates cached project files used by @file autocomplete.
@@ -278,6 +313,30 @@ func (m *Model) IsRunning() bool {
 	return m.agentRunning
 }
 
+// sessionUsageTotals returns cumulative token usage across models in this
+// session, falling back to the agent's token counter when needed.
+func (m *Model) sessionUsageTotals() usageTotals {
+	var total usageTotals
+	for _, u := range m.usageByModel {
+		total.InputTokens += u.InputTokens
+		total.OutputTokens += u.OutputTokens
+		total.ReasoningTokens += u.ReasoningTokens
+		total.CacheReadTokens += u.CacheReadTokens
+		total.CacheWriteTokens += u.CacheWriteTokens
+	}
+	if total.total() == 0 && m.opts.Agent != nil {
+		a := m.opts.Agent.UsageTotals()
+		total = usageTotals{
+			InputTokens:      a.InputTokens,
+			OutputTokens:     a.OutputTokens,
+			ReasoningTokens:  a.ReasoningTokens,
+			CacheReadTokens:  a.CacheReadTokens,
+			CacheWriteTokens: a.CacheWriteTokens,
+		}
+	}
+	return total
+}
+
 // InputValue returns current text inside the input box.
 func (m *Model) InputValue() string {
 	return m.input.Value()
@@ -335,7 +394,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.refreshViewport(true)
 			return m, nil
 		}
-		m.openPicker(PickerSessions, sessionPickerItems(ev.Sessions), false)
+		m.openPicker(PickerSessions, sessionPickerItems(ev.Sessions, m.opts.Store), false)
 		return m, nil
 
 	case StatusNoticeMsg:
@@ -356,6 +415,17 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.refreshViewport(true)
 		return m, nil
+
+	case ModelsRefreshedMsg:
+		m.refreshingModels = false
+		m.applyModelsRefresh(ev)
+		return m, nil
+
+	case modelsRefreshTickMsg:
+		if m.opts.RefreshModels == nil {
+			return m, nil
+		}
+		return m, tea.Batch(m.refreshModelsCmd(false), m.modelsRefreshTickCmd())
 
 	case ApprovalRequestMsg:
 		if ev.Ctx != nil && ev.Ctx.Err() != nil {
@@ -476,8 +546,7 @@ func (m *Model) handleKeyMsg(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 	// Note: KeyCtrlM is an alias for KeyEnter (carriage return) in terminals,
 	// so it must never be used as a shortcut. Use Ctrl+P for the model picker.
 	case key.Type == tea.KeyCtrlP || key.String() == "ctrl+p":
-		m.openModelPicker()
-		return m, nil
+		return m, m.openModelPicker()
 
 	case key.String() == "alt+t" || key.String() == "alt+T":
 		m.cycleThinkingLevel()
@@ -567,6 +636,56 @@ func (m *Model) handlePickerKey(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	}
+	if m.pickerKind == PickerSessionDelete || m.pickerKind == PickerSessionDeleteAll {
+		switch strings.ToLower(key.String()) {
+		case "y":
+			m.resolveSessionDeletePicker(true)
+			return m, nil
+		case "n", "esc":
+			m.resolveSessionDeletePicker(false)
+			return m, nil
+		case "up", "k":
+			if m.pickerCursor > 0 {
+				m.pickerCursor--
+			}
+			return m, nil
+		case "down", "j":
+			if m.pickerCursor < len(m.pickerItems)-1 {
+				m.pickerCursor++
+			}
+			return m, nil
+		case "enter":
+			if len(m.pickerItems) > 0 && m.pickerCursor >= 0 && m.pickerCursor < len(m.pickerItems) {
+				chosen := m.pickerItems[m.pickerCursor]
+				m.resolveSessionDeletePicker(strings.HasPrefix(chosen.ID, "confirm-"))
+			}
+			return m, nil
+		}
+		return m, nil
+	}
+	if m.pickerKind == PickerModel {
+		if key.String() == "ctrl+r" || key.Type == tea.KeyCtrlR {
+			return m, m.refreshModelsCmd(true)
+		}
+	}
+	if m.pickerKind == PickerSessions {
+		switch key.String() {
+		case "d", "delete":
+			if len(m.pickerItems) > 0 && m.pickerCursor >= 0 && m.pickerCursor < len(m.pickerItems) {
+				m.openSessionDeleteConfirm(m.pickerItems[m.pickerCursor])
+			}
+			return m, nil
+		case "D", "ctrl+d":
+			m.openDeleteAllSessionsConfirm()
+			return m, nil
+		}
+		if key.Type == tea.KeyDelete {
+			if len(m.pickerItems) > 0 && m.pickerCursor >= 0 && m.pickerCursor < len(m.pickerItems) {
+				m.openSessionDeleteConfirm(m.pickerItems[m.pickerCursor])
+			}
+			return m, nil
+		}
+	}
 
 	switch {
 	case key.Type == tea.KeyEsc || key.String() == "esc":
@@ -620,6 +739,75 @@ func (m *Model) openPicker(kind PickerKind, items []PickerItem, pendingAdmin boo
 	m.pickerItems = items
 	m.pickerCursor = 0
 	m.pendingAdmin = pendingAdmin
+	m.sessionDeleteID = ""
+	m.sessionDeleteLabel = ""
+	m.sessionDeleteAll = false
+}
+
+func (m *Model) openSessionDeleteConfirm(item PickerItem) {
+	label := item.Label
+	if detail := strings.TrimSpace(item.Detail); detail != "" && detail != item.Label {
+		label += " — " + detail
+	}
+	m.openPicker(PickerSessionDelete, []PickerItem{
+		{ID: "confirm-delete", Label: "[y] Delete session", Detail: label},
+		{ID: "cancel-delete", Label: "[n] Keep session", Detail: "Cancel deletion"},
+	}, false)
+	m.sessionDeleteID = item.ID
+	m.sessionDeleteLabel = label
+	m.sessionDeleteAll = false
+}
+
+func (m *Model) openDeleteAllSessionsConfirm() {
+	count := len(m.pickerItems)
+	m.openPicker(PickerSessionDeleteAll, []PickerItem{
+		{ID: "confirm-delete-all", Label: "[y] Delete ALL sessions", Detail: fmt.Sprintf("Permanently delete all %d saved sessions", count)},
+		{ID: "cancel-delete-all", Label: "[n] Cancel", Detail: "Keep all sessions"},
+	}, false)
+	m.sessionDeleteAll = true
+	m.sessionDeleteID = ""
+	m.sessionDeleteLabel = fmt.Sprintf("%d sessions", count)
+}
+
+func (m *Model) resolveSessionDeletePicker(confirmed bool) {
+	target := m.sessionDeleteID
+	all := m.sessionDeleteAll
+	m.pickerKind = PickerNone
+	m.pickerItems = nil
+	m.pickerCursor = 0
+	m.pendingAdmin = false
+	m.sessionDeleteID = ""
+	m.sessionDeleteLabel = ""
+	m.sessionDeleteAll = false
+	if !confirmed {
+		m.appendNotice("Session deletion canceled.", false)
+		m.refreshViewport(true)
+		return
+	}
+	if all {
+		msg, err := m.deleteAllSavedSessions()
+		if err != nil {
+			m.appendNotice("Failed to delete all sessions: "+err.Error(), true)
+		} else {
+			m.appendNotice(msg, false)
+		}
+		m.refreshViewport(true)
+		return
+	}
+	wasActive := target == m.sessionID
+	msg, err := m.deleteSavedSession(target)
+	if err != nil {
+		m.appendNotice("Failed to delete session: "+err.Error(), true)
+		m.refreshViewport(true)
+		return
+	}
+	m.appendNotice(msg, false)
+	if !wasActive && m.opts.Store != nil {
+		if sessions, lerr := m.opts.Store.ListSessions(); lerr == nil && len(sessions) > 0 {
+			m.openPicker(PickerSessions, sessionPickerItems(sessions, m.opts.Store), false)
+		}
+	}
+	m.refreshViewport(true)
 }
 
 func (m *Model) closeActivePicker(approved bool) {
@@ -629,6 +817,9 @@ func (m *Model) closeActivePicker(approved bool) {
 	m.pickerItems = nil
 	m.pickerCursor = 0
 	m.pendingAdmin = false
+	m.sessionDeleteID = ""
+	m.sessionDeleteLabel = ""
+	m.sessionDeleteAll = false
 
 	if kind == PickerApproval && len(m.approvalQueue) > 0 {
 		cur := m.approvalQueue[0]
@@ -672,6 +863,31 @@ func (m *Model) presentNextApproval() {
 	m.pickerCursor = 0
 }
 
+// approvalPreviewText renders bounded human-review detail for an approval
+// request (summary, preview, and unified diff where available).
+func approvalPreviewText(req tools.ApprovalRequest) string {
+	var parts []string
+	if p := strings.TrimSpace(req.Preview); p != "" {
+		parts = append(parts, "Preview: "+p)
+	}
+	if d := strings.TrimSpace(req.Diff); d != "" {
+		parts = append(parts, "Diff:\n"+d)
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	text := strings.Join(parts, "\n\n")
+	const maxApprovalModalChars = 6000
+	if len(text) > maxApprovalModalChars {
+		cut := text[:maxApprovalModalChars]
+		for len(cut) > 0 && cut[len(cut)-1]&0xC0 == 0x80 {
+			cut = cut[:len(cut)-1]
+		}
+		text = cut + "\n... [approval detail truncated]"
+	}
+	return text
+}
+
 func (m *Model) resolvePendingApprovals(approved bool) {
 	for _, ap := range m.approvalQueue {
 		select {
@@ -682,7 +898,7 @@ func (m *Model) resolvePendingApprovals(approved bool) {
 	m.approvalQueue = nil
 }
 
-func (m *Model) openModelPicker() {
+func (m *Model) openModelPicker() tea.Cmd {
 	items := modelPickerItems(m)
 	m.openPicker(PickerModel, items, false)
 	for i, item := range items {
@@ -692,6 +908,147 @@ func (m *Model) openModelPicker() {
 			break
 		}
 	}
+	return m.maybeRefreshModelsCmd()
+}
+
+func (m *Model) maybeRefreshModelsCmd() tea.Cmd {
+	if m.opts.RefreshModels == nil || m.refreshingModels {
+		return nil
+	}
+	if !m.lastModelsRefresh.IsZero() && m.now().Sub(m.lastModelsRefresh) < 30*time.Second {
+		return nil
+	}
+	return m.refreshModelsCmd(false)
+}
+
+func (m *Model) refreshModelsCmd(manual bool) tea.Cmd {
+	if m.opts.RefreshModels == nil || m.refreshingModels {
+		return nil
+	}
+	m.refreshingModels = true
+	activeProvider := m.activeProvider
+	activeModel := m.activeModel
+	refresh := m.opts.RefreshModels
+	ctx := m.parentContext()
+	return func() tea.Msg {
+		models, windows, err := refresh(ctx, activeProvider, activeModel)
+		return ModelsRefreshedMsg{
+			Models:         models,
+			ContextWindows: windows,
+			Err:            err,
+			Manual:         manual,
+		}
+	}
+}
+
+func (m *Model) modelsRefreshTickCmd() tea.Cmd {
+	if m.opts.RefreshModels == nil {
+		return nil
+	}
+	interval := m.opts.ModelRefreshInterval
+	if interval <= 0 {
+		interval = 5 * time.Minute
+	}
+	return tea.Tick(interval, func(time.Time) tea.Msg {
+		return modelsRefreshTickMsg{}
+	})
+}
+
+func (m *Model) applyModelsRefresh(ev ModelsRefreshedMsg) {
+	if len(ev.ContextWindows) > 0 {
+		merged := make(map[string]int, len(m.opts.Config.DetectedContextWindows)+len(ev.ContextWindows))
+		for id, limit := range m.opts.Config.DetectedContextWindows {
+			if strings.TrimSpace(id) != "" && limit > 0 {
+				merged[id] = limit
+			}
+		}
+		for id, limit := range ev.ContextWindows {
+			if strings.TrimSpace(id) != "" && limit > 0 {
+				merged[strings.TrimSpace(id)] = limit
+			}
+		}
+		m.opts.Config.DetectedContextWindows = merged
+		if m.opts.Agent != nil {
+			m.opts.Agent.SetDetectedContextWindows(merged)
+		}
+	}
+	m.lastModelsRefresh = m.now()
+
+	var added []string
+	if len(ev.Models) > 0 {
+		old := make(map[string]bool, len(m.opts.Models))
+		for _, opt := range m.opts.Models {
+			old[opt.Provider+"\x00"+opt.Model] = true
+		}
+		models := append([]ModelOption(nil), ev.Models...)
+		activePresent := false
+		for _, opt := range models {
+			if opt.Provider == m.activeProvider && opt.Model == m.activeModel {
+				activePresent = true
+				break
+			}
+		}
+		if !activePresent && m.activeModel != "" {
+			ctx := m.opts.Config.EffectiveContextWindow(m.activeModel, 0)
+			models = append(models, ModelOption{
+				Provider:      m.activeProvider,
+				Model:         m.activeModel,
+				Label:         m.activeModel,
+				ContextWindow: ctx,
+			})
+		}
+		newSet := make(map[string]bool, len(models))
+		for _, opt := range models {
+			key := opt.Provider + "\x00" + opt.Model
+			newSet[key] = true
+			if !old[key] {
+				added = append(added, opt.Model)
+			}
+		}
+		m.opts.Models = models
+		if m.pickerKind == PickerModel {
+			selectedProvider, selectedModel := m.activeProvider, m.activeModel
+			if m.pickerCursor >= 0 && m.pickerCursor < len(m.pickerItems) {
+				selectedProvider = m.pickerItems[m.pickerCursor].Provider
+				selectedModel = m.pickerItems[m.pickerCursor].Model
+			}
+			items := modelPickerItems(m)
+			m.openPicker(PickerModel, items, false)
+			for i, item := range items {
+				if item.Model == selectedModel &&
+					(item.Provider == selectedProvider || selectedProvider == "" || item.Provider == "") {
+					m.pickerCursor = i
+					break
+				}
+			}
+		}
+	}
+
+	if m.opts.Agent != nil {
+		m.maxContext = m.opts.Agent.EffectiveMaxContextTokens(m.activeModel)
+	} else {
+		m.maxContext = m.opts.Config.EffectiveContextWindow(m.activeModel, m.maxContext)
+	}
+
+	switch {
+	case ev.Manual && ev.Err != nil && len(ev.Models) > 0:
+		m.appendNotice("Model sync failed; using cached catalog: "+ev.Err.Error(), true)
+	case ev.Manual && ev.Err != nil:
+		m.appendNotice("Model refresh failed: "+ev.Err.Error(), true)
+	case ev.Manual:
+		m.appendNotice(fmt.Sprintf("Models refreshed: %d available.", len(m.opts.Models)), false)
+	case ev.Err == nil && len(added) > 0:
+		preview := added
+		if len(preview) > 3 {
+			preview = preview[:3]
+		}
+		suffix := ""
+		if len(added) > len(preview) {
+			suffix = fmt.Sprintf(", +%d more", len(added)-len(preview))
+		}
+		m.appendNotice(fmt.Sprintf("Model catalog updated: %d models (+%d new: %s%s).", len(m.opts.Models), len(added), strings.Join(preview, ", "), suffix), false)
+	}
+	m.refreshViewport(true)
 }
 
 func (m *Model) applyPickerSelection(item PickerItem) {
@@ -781,6 +1138,9 @@ func (m *Model) selectModel(providerName, model string) error {
 	}
 	if m.opts.Agent != nil {
 		m.opts.Agent.SetModel(model)
+		m.maxContext = m.opts.Agent.EffectiveMaxContextTokens(model)
+	} else {
+		m.maxContext = m.opts.Config.EffectiveContextWindow(model, m.maxContext)
 	}
 	// Keep the selected thinking level valid for the new model's detected
 	// capabilities instead of leaving a level the model cannot honor.
@@ -980,6 +1340,7 @@ func (m *Model) executeSlashCommand(raw string) (tea.Model, tea.Cmd) {
 		if out.Notice != "" {
 			m.appendNotice(out.Notice, out.IsError)
 		}
+		var refreshCmd tea.Cmd
 		if out.OpenPicker != PickerNone {
 			m.openPicker(out.OpenPicker, out.PickerItems, out.PendingAdmin)
 			switch out.OpenPicker {
@@ -998,6 +1359,15 @@ func (m *Model) executeSlashCommand(raw string) (tea.Model, tea.Cmd) {
 						break
 					}
 				}
+				refreshCmd = m.maybeRefreshModelsCmd()
+			}
+		}
+		if out.RefreshModels {
+			if cmd := m.refreshModelsCmd(true); cmd != nil {
+				m.appendNotice("Refreshing model catalog…", false)
+				refreshCmd = cmd
+			} else {
+				m.appendNotice("Model refresh is not configured or already running.", true)
 			}
 		}
 		m.refreshViewport(true)
@@ -1005,7 +1375,7 @@ func (m *Model) executeSlashCommand(raw string) (tea.Model, tea.Cmd) {
 			m.quitting = true
 			return m, tea.Quit
 		}
-		return m, nil
+		return m, refreshCmd
 	}
 
 	parts := strings.Fields(raw)
@@ -1020,7 +1390,17 @@ func (m *Model) executeSlashCommand(raw string) (tea.Model, tea.Cmd) {
 		m.usedContext = 0
 		m.appendNotice("Started a new session.", false)
 	case "/model":
-		m.openModelPicker()
+		if len(parts) > 1 && isModelRefreshArg(parts[1]) {
+			if cmd := m.refreshModelsCmd(true); cmd != nil {
+				m.appendNotice("Refreshing model catalog…", false)
+				m.refreshViewport(true)
+				return m, cmd
+			}
+			m.appendNotice("Model refresh is not configured or already running.", true)
+			break
+		}
+		m.refreshViewport(true)
+		return m, m.openModelPicker()
 	case "/mode":
 		if len(parts) > 1 {
 			if parsed, ok := tools.ParsePermissionMode(parts[1]); ok {
@@ -1255,6 +1635,23 @@ func (m *Model) handleAgentEvent(ev agent.Event) {
 	case agent.EventCompact:
 		m.appendNotice("Context compacted.", false)
 
+	case agent.EventDiagnostic:
+		text := "Diagnostic"
+		if ev.Kind != "" {
+			text = ev.Kind
+		}
+		if ev.Err != nil {
+			text += ": " + ev.Err.Error()
+		}
+		m.appendNotice(text, true)
+
+	case agent.EventVerify:
+		content := ev.Summary
+		if strings.TrimSpace(ev.Output) != "" {
+			content += "\n" + ev.Output
+		}
+		m.appendNotice(content, ev.IsError)
+
 	case agent.EventCanceled:
 		m.finishRunningBlocks()
 		m.appendNotice("Operation canceled.", false)
@@ -1323,6 +1720,7 @@ func (m *Model) StartAgentRun(ctx context.Context, prompt string, send func(tea.
 	// Route tool permission requests through the TUI approval queue.
 	ag.SetApprovalFunc(m.MakeApprovalFunc(send))
 
+	m.maybeUpdateSessionTitle(prompt)
 	m.appendUserBlock(prompt)
 	m.refreshViewport(true)
 
@@ -1502,7 +1900,7 @@ func (m *Model) refreshViewport(scrollToBottom bool) {
 func (m *Model) renderChatLog() string {
 	var b strings.Builder
 	if len(m.blocks) == 0 {
-		b.WriteString(m.styles.InfoStyle.Render("Ready. Type a message, @file, or /command."))
+		b.WriteString(m.renderEmptyState())
 	} else {
 		for i, blk := range m.blocks {
 			if i > 0 {
@@ -1516,6 +1914,19 @@ func (m *Model) renderChatLog() string {
 		b.WriteString(m.renderLoadingLine())
 	}
 	return b.String()
+}
+
+func (m *Model) renderEmptyState() string {
+	mark := m.styles.EmptyMark.Render("◆") + " " + m.styles.EmptyTitle.Render("Apollo")
+	subtitle := m.styles.EmptySubtitle.Render("What are we building today?")
+	hints := m.styles.EmptyKey.Render("@ files") +
+		m.styles.EmptyHint.Render("   ·   ") +
+		m.styles.EmptyKey.Render("/ commands") +
+		m.styles.EmptyHint.Render("   ·   ") +
+		m.styles.EmptyKey.Render("Ctrl+P models") +
+		m.styles.EmptyHint.Render("   ·   ") +
+		m.styles.EmptyKey.Render("Shift+Tab mode")
+	return "\n" + mark + "\n" + subtitle + "\n\n" + m.styles.EmptyHint.Render("Type a message to begin  ·  ") + hints
 }
 
 func (m *Model) hasRunningBlock() bool {
@@ -1536,7 +1947,7 @@ func (m *Model) renderLoadingLine() string {
 			secs = 0
 		}
 	}
-	return m.styles.LoadingStyle.Render(fmt.Sprintf(
+	return "  " + m.styles.LoadingStyle.Render(fmt.Sprintf(
 		"%s %s is thinking... (%.1fs) [Esc to cancel]",
 		frame,
 		m.assistantLabel(),
@@ -1555,19 +1966,43 @@ func (m *Model) assistantBlockLabel(blk ChatBlock) string {
 func (m *Model) renderBlock(blk ChatBlock) string {
 	switch blk.Kind {
 	case BlockUser:
-		return m.styles.UserLabel.Render("You: ") + blk.Content
+		bar := m.styles.UserBar.Render("▌")
+		label := m.styles.UserLabel.Render("You")
+		lines := strings.Split(blk.Content, "\n")
+		var b strings.Builder
+		b.WriteString(bar)
+		b.WriteString(" ")
+		b.WriteString(label)
+		if len(lines) > 0 && lines[0] != "" {
+			b.WriteString("  ")
+			b.WriteString(m.styles.UserText.Render(lines[0]))
+		}
+		for _, line := range lines[1:] {
+			b.WriteByte('\n')
+			b.WriteString(bar)
+			b.WriteString("   ")
+			if line != "" {
+				b.WriteString(m.styles.UserText.Render(line))
+			}
+		}
+		return b.String()
 
 	case BlockAssistant:
 		label := m.assistantBlockLabel(blk)
 		if strings.TrimSpace(blk.Content) == "" && blk.Running {
 			frame := spinnerFrames[m.spinnerFrame%len(spinnerFrames)]
-			return m.styles.LoadingStyle.Render(fmt.Sprintf("%s %s is thinking...", frame, label))
+			return "  " + m.styles.LoadingStyle.Render(fmt.Sprintf("%s %s is thinking...", frame, label))
 		}
-		rendered := RenderMarkdown(blk.Content, m.viewport.Width-2)
+		mark := m.styles.AssistantMark.Render("✦")
+		header := mark + " " + m.styles.AssistantLbl.Render(label+":")
+		if strings.TrimSpace(blk.Content) == "" {
+			return header
+		}
+		rendered := RenderMarkdown(blk.Content, maxInt(m.viewport.Width-4, 16))
 		if rendered == "" {
 			rendered = blk.Content
 		}
-		return m.styles.AssistantLbl.Render(label+": ") + rendered
+		return header + "\n" + indentBlock(rendered, "  ")
 
 	case BlockThinking:
 		secs := blk.Elapsed.Seconds()
@@ -1577,15 +2012,16 @@ func (m *Model) renderBlock(blk ChatBlock) string {
 		if secs < 0 {
 			secs = 0
 		}
-		frame := spinnerFrames[m.spinnerFrame%len(spinnerFrames)]
+		icon := "◇"
+		if blk.Expanded {
+			icon = "◆"
+		}
 		if blk.Running {
-			icon := "▸"
 			hint := "[Ctrl+O to expand]"
 			if blk.Expanded {
-				icon = "▾"
 				hint = "[Ctrl+O to collapse]"
 			}
-			line := fmt.Sprintf("%s %s Thinking... (%.1fs) %s", frame, icon, secs, hint)
+			line := fmt.Sprintf("%s Thinking... (%.1fs)  %s", icon, secs, hint)
 			if blk.Expanded {
 				body := blk.Content
 				if body == "" {
@@ -1593,16 +2029,18 @@ func (m *Model) renderBlock(blk ChatBlock) string {
 				}
 				line += "\n" + body
 			}
-			return m.styles.ThinkingStyle.Render(line)
+			return "  " + m.styles.ThinkingMark.Render(icon) + " " + m.styles.ThinkingStyle.Render(strings.TrimPrefix(line, icon+" "))
 		}
 		if blk.Expanded {
 			body := blk.Content
 			if body == "" {
 				body = "(empty reasoning)"
 			}
-			return m.styles.ThinkingStyle.Render(fmt.Sprintf("▾ Thinking (%.1fs) [Ctrl+O to collapse]\n%s", secs, body))
+			line := fmt.Sprintf("Thinking (%.1fs)  [Ctrl+O to collapse]\n%s", secs, body)
+			return "  " + m.styles.ThinkingMark.Render(icon) + " " + m.styles.ThinkingStyle.Render(line)
 		}
-		return m.styles.ThinkingStyle.Render(fmt.Sprintf("▸ Thinking (%.1fs) [Ctrl+O to expand]", secs))
+		line := fmt.Sprintf("Thinking (%.1fs)  [Ctrl+O to expand]", secs)
+		return "  " + m.styles.ThinkingMark.Render(icon) + " " + m.styles.ThinkingStyle.Render(line)
 
 	case BlockTool:
 		summary := strings.TrimSpace(blk.Summary)
@@ -1616,11 +2054,14 @@ func (m *Model) renderBlock(blk ChatBlock) string {
 			}
 		}
 		style := m.styles.ToolStyle
+		markStyle := m.styles.ToolMark
 		if blk.IsError {
 			style = m.styles.ToolErrStyle
+			markStyle = m.styles.ErrorStyle
 		}
 		if blk.Running {
-			return style.Render("▸ " + summary)
+			frame := spinnerFrames[m.spinnerFrame%len(spinnerFrames)]
+			return "  " + markStyle.Render(frame) + " " + style.Render(summary)
 		}
 		if blk.Expanded {
 			detail := blk.Diff
@@ -1630,20 +2071,69 @@ func (m *Model) renderBlock(blk ChatBlock) string {
 			if strings.TrimSpace(detail) == "" {
 				detail = "(no details)"
 			}
-			return style.Render("▾ " + summary + "\n" + detail)
+			return "  " + markStyle.Render("▾") + " " + style.Render(summary+":") + "\n" + indentBlock(detail, "    ")
 		}
-		return style.Render("✓ " + summary + " [Ctrl+O]")
+		return "  " + markStyle.Render("✓") + " " + style.Render(summary+"  [Ctrl+O]")
 
 	case BlockQueued:
 		badge := m.styles.QueuedBadge.Render("[Queued]")
 		return badge + " " + m.styles.QueuedBox.Render(blk.Content)
 
 	case BlockError:
-		return m.styles.ErrorStyle.Render("! " + blk.Content)
+		return "  " + m.styles.ErrorStyle.Render("✗ "+blk.Content)
 
 	default:
-		return m.styles.InfoStyle.Render("• " + blk.Content)
+		return "  " + m.styles.InfoStyle.Render("• "+blk.Content)
 	}
+}
+
+// renderHeader renders the one-line brand/session title bar.
+func (m *Model) renderHeader() string {
+	title := strings.TrimSpace(m.sessionTitle)
+	if title == "" {
+		title = "Untitled session"
+	}
+	badge := m.styles.BrandBadge.Render("◆ Apollo")
+	statusText := "● Ready"
+	statusStyle := m.styles.HeaderReady
+	if m.agentRunning {
+		statusText = "◌ Working"
+		statusStyle = m.styles.HeaderBusy
+	}
+	status := statusStyle.Render(statusText)
+	innerW := maxInt(m.width-2, 8)
+	const leftGap = 2
+	id := strings.TrimSpace(m.sessionID)
+
+	right := status
+	if id != "" {
+		metaMax := minInt(34, maxInt(innerW-40, 8))
+		metaText := truncateText(id, metaMax)
+		withMeta := m.styles.SessionMeta.Render(metaText) + surfaceSpace.Render("  ") + status
+		leftTry := lipgloss.Width(badge) + leftGap + 12
+		if lipgloss.Width(withMeta)+leftTry <= innerW {
+			right = withMeta
+		}
+	}
+	titleMax := innerW - lipgloss.Width(badge) - leftGap - lipgloss.Width(right) - 2
+	if titleMax < 4 {
+		right = status
+		titleMax = maxInt(innerW-lipgloss.Width(badge)-leftGap-lipgloss.Width(right)-2, 4)
+	}
+	left := badge + surfaceSpace.Render(strings.Repeat(" ", leftGap)) + m.styles.SessionTitle.Render(truncateText(title, titleMax))
+	return composeBar(left, right, m.width, m.styles.HeaderBar)
+}
+
+func (m *Model) renderStatusBar() string {
+	return m.styles.RenderStatusBarWithUsage(
+		m.activeModel,
+		m.permissionMode,
+		m.thinkingLevel,
+		m.usedContext,
+		m.maxContext,
+		m.sessionUsageTotals(),
+		m.width,
+	)
 }
 
 // View renders the full-screen alternate-screen UI.
@@ -1652,81 +2142,65 @@ func (m *Model) View() string {
 		return ""
 	}
 
-	title := "Apollo"
-	if m.sessionID != "" {
-		title += " • " + m.sessionID
-	}
-	if m.sessionTitle != "" {
-		title += " (" + m.sessionTitle + ")"
-	}
-	header := m.styles.Header.Render(title)
-
+	header := m.renderHeader()
 	var body string
 	if m.pickerKind != PickerNone {
 		body = m.renderPickerModal()
 	} else {
 		var parts []string
-		parts = append(parts, m.viewport.View())
+		viewportView := lipgloss.NewStyle().Padding(0, 2).Render(m.viewport.View())
+		parts = append(parts, viewportView)
 		if m.acKind != AutocompleteNone && len(m.acCandidates) > 0 {
 			parts = append(parts, m.renderAutocompleteBox())
 		}
-		parts = append(parts, m.styles.InputBox.Render(m.input.View()))
+		inputStyle := m.styles.InputBox
+		if m.agentRunning {
+			inputStyle = m.styles.InputBoxBusy
+		}
+		parts = append(parts, inputStyle.Render(m.input.View()))
 		body = lipgloss.JoinVertical(lipgloss.Left, parts...)
 	}
 
-	statusBase := m.styles.StatusBase.Width(m.width)
-	status := statusBase.Render(
-		fmt.Sprintf("%s | Mode: %s | Think: %s | %s",
-			nonEmptyOr(m.activeModel, "no-model"),
-			FormatModeLabel(m.permissionMode),
-			FormatThinkLabel(m.thinkingLevel),
-			FormatContextPercent(m.usedContext, m.maxContext),
-		),
-	)
-	if m.permissionMode == tools.ModePlan {
-		status = statusBase.Render(
-			fmt.Sprintf("%s | %s | Think: %s | %s",
-				nonEmptyOr(m.activeModel, "no-model"),
-				m.styles.ModePlanBadge.Render("Mode: Plan"),
-				FormatThinkLabel(m.thinkingLevel),
-				FormatContextPercent(m.usedContext, m.maxContext),
-			),
-		)
-	} else if m.permissionMode == tools.ModeAdmin {
-		status = statusBase.Render(
-			fmt.Sprintf("%s | %s | Think: %s | %s",
-				nonEmptyOr(m.activeModel, "no-model"),
-				m.styles.ModeAdmnBadge.Render("Mode: Admin [UNRESTRICTED]"),
-				FormatThinkLabel(m.thinkingLevel),
-				FormatContextPercent(m.usedContext, m.maxContext),
-			),
-		)
-	}
-
+	status := m.renderStatusBar()
 	return lipgloss.JoinVertical(lipgloss.Left, header, body, status)
 }
 
 func (m *Model) renderAutocompleteBox() string {
+	maxW := maxInt(m.width-10, 12)
 	var lines []string
 	for i, c := range m.acCandidates {
-		row := fmt.Sprintf("%-26s %s", c.Display, c.Description)
+		row := fmt.Sprintf("%-24s %s", c.Display, c.Description)
+		row = truncateText(row, maxW)
 		if i == m.acCursor {
-			lines = append(lines, m.styles.AutoSelected.Render(row))
+			lines = append(lines, m.styles.AutoSelected.Render(" "+row))
 		} else {
-			lines = append(lines, row)
+			lines = append(lines, " "+row)
 		}
 	}
 	return m.styles.Autocomplete.Render(strings.Join(lines, "\n"))
 }
 
-// pickerPageSize returns the number of picker rows that fit in the terminal
-// without overflowing the modal. Header, status, modal border/padding, and the
-// two-line picker heading account for 8 lines.
-func (m *Model) pickerPageSize() int {
-	rows := m.height - 8
-	if rows < 1 {
-		rows = 1
+// pickerLayout computes the number of picker rows and optional chrome that fit
+// in the terminal while keeping the header and status bar visible.
+func (m *Model) pickerLayout() (pageSize int, showBlank, showFooter bool) {
+	showBlank = m.height >= 10
+	showFooter = m.height >= 13
+	chrome := 4 + 1 // border (2) + vertical padding (2) + heading
+	if showBlank {
+		chrome++
 	}
+	if showFooter {
+		chrome += 2
+	}
+	pageSize = m.height - 2 - chrome
+	if pageSize < 1 {
+		pageSize = 1
+	}
+	return pageSize, showBlank, showFooter
+}
+
+func (m *Model) pickerPageSize() int {
+	rows, _, _ := m.pickerLayout()
 	return rows
 }
 
@@ -1740,10 +2214,9 @@ func (m *Model) renderPickerModal() string {
 		cursor = total - 1
 	}
 
-	pageSize := m.pickerPageSize()
+	pageSize, showBlank, showFooter := m.pickerLayout()
 	start, end := 0, total
 	if total > pageSize {
-		// Center the selected row when possible so adjacent models are visible.
 		start = cursor - pageSize/2
 		if start < 0 {
 			start = 0
@@ -1754,19 +2227,37 @@ func (m *Model) renderPickerModal() string {
 		end = start + pageSize
 	}
 
+	danger := m.pickerKind == PickerApproval ||
+		m.pickerKind == PickerSessionDelete ||
+		m.pickerKind == PickerSessionDeleteAll
+
 	var heading string
+	var hint string
 	switch m.pickerKind {
 	case PickerMode:
-		heading = "Select Permission Mode (Enter to apply, Esc to cancel)"
+		heading = "Select Permission Mode"
+		hint = "↑↓ move  ·  Enter apply  ·  Esc cancel"
 	case PickerModel:
-		heading = fmt.Sprintf("Select Model (%d/%d) — ↑↓ scroll, Enter apply, Esc cancel", cursor+1, total)
+		heading = fmt.Sprintf("Select Model (%d/%d)", cursor+1, total)
+		if m.refreshingModels {
+			heading += " · refreshing…"
+		}
+		hint = "↑↓ move  ·  Enter apply  ·  Ctrl+R refresh  ·  Esc cancel"
 	case PickerThinking:
-		heading = fmt.Sprintf("Select Thinking Level for %s — auto-detected (Enter apply, Esc cancel)",
-			nonEmptyOr(m.activeModel, "active model"))
+		heading = "Select Thinking Level"
+		hint = "↑↓ move  ·  Enter apply  ·  Esc cancel"
 	case PickerSessions:
-		heading = "Select Saved Session (Enter to load, Esc to cancel)"
+		heading = fmt.Sprintf("Saved Sessions (%d)", total)
+		hint = "↑↓ move  ·  Enter load  ·  d delete  ·  D delete all  ·  Esc cancel"
+	case PickerSessionDelete:
+		heading = "Delete Saved Session?"
+		hint = "y / Enter delete  ·  n / Esc cancel"
+	case PickerSessionDeleteAll:
+		heading = "Delete ALL Saved Sessions?"
+		hint = "y / Enter delete all  ·  n / Esc cancel"
 	case PickerApproval:
-		heading = "Permission Required (y = approve, n/Esc = deny)"
+		heading = "Permission Required"
+		hint = "↑↓ choose  ·  y approve  ·  n / Esc deny"
 	}
 	if start > 0 || end < total {
 		if total > 0 {
@@ -1774,9 +2265,25 @@ func (m *Model) renderPickerModal() string {
 		}
 	}
 
+	modalW := minInt(maxInt(m.width-4, 24), 76)
+	if modalW > m.width {
+		modalW = m.width
+	}
+	innerW := maxInt(modalW-6, 8)
+	headingStyle := m.styles.ModalHeading
+	boxStyle := m.styles.ModalBox
+	if danger {
+		headingStyle = lipgloss.NewStyle().Bold(true).Foreground(colError)
+		boxStyle = m.styles.ModalDanger
+	}
+
 	var b strings.Builder
-	b.WriteString(m.styles.Header.Render(heading))
-	b.WriteString("\n\n")
+	b.WriteString(headingStyle.Render(truncateText(heading, innerW)))
+	if showBlank {
+		b.WriteString("\n\n")
+	} else {
+		b.WriteString("\n")
+	}
 	for i := start; i < end; i++ {
 		it := m.pickerItems[i]
 		rowCursor := "  "
@@ -1787,16 +2294,78 @@ func (m *Model) renderPickerModal() string {
 		if it.Detail != "" {
 			line += " — " + it.Detail
 		}
+		line = truncateText(line, innerW)
 		if i == cursor {
-			b.WriteString(m.styles.AutoSelected.Render(line))
+			if pad := innerW - lipgloss.Width(line); pad > 0 {
+				line += strings.Repeat(" ", pad)
+			}
+			b.WriteString(m.styles.PickerSelect.Render(line))
 		} else {
-			b.WriteString(line)
+			b.WriteString(m.styles.PickerRow.Render(line))
 		}
 		if i < end-1 {
 			b.WriteByte('\n')
 		}
 	}
-	return m.styles.ModalBox.Render(b.String())
+	if m.pickerKind == PickerApproval && len(m.approvalQueue) > 0 {
+		if detail := approvalPreviewText(m.approvalQueue[0].Request); detail != "" {
+			previewLines := strings.Split(detail, "\n")
+			// Header (1) + status (1) + modal border/padding (4) consume 6 rows
+			// outside the modal content; reserve one blank line between each
+			// modal section and two rows for the footer hint.
+			contentLimit := maxInt(m.height-6, 1)
+			lineCount := 1 // heading
+			if showBlank {
+				lineCount++
+			}
+			lineCount += end - start
+			previewGap := 0
+			if showBlank {
+				previewGap = 1
+			}
+			footerLines := 0
+			if showFooter && hint != "" {
+				footerLines = 2
+			}
+			avail := contentLimit - lineCount - footerLines - previewGap
+			if avail >= 1 {
+				showLines := len(previewLines)
+				truncated := showLines > avail
+				if truncated {
+					// Keep one row for the truncation marker.
+					showLines = avail - 1
+					if showLines < 0 {
+						showLines = 0
+					}
+				}
+				if showLines > 0 || truncated {
+					if showBlank {
+						b.WriteString("\n\n")
+					} else {
+						b.WriteByte('\n')
+					}
+					for i := 0; i < showLines; i++ {
+						if i > 0 {
+							b.WriteByte('\n')
+						}
+						b.WriteString(truncateText(strings.TrimRight(previewLines[i], " \t"), innerW))
+					}
+					if truncated {
+						if showLines > 0 {
+							b.WriteByte('\n')
+						}
+						b.WriteString(m.styles.ModalHint.Render(truncateText("… preview truncated", innerW)))
+					}
+				}
+			}
+		}
+	}
+	if showFooter && hint != "" {
+		b.WriteString("\n\n")
+		b.WriteString(m.styles.ModalHint.Render(truncateText(hint, innerW)))
+	}
+	modal := boxStyle.Render(b.String())
+	return lipgloss.PlaceHorizontal(m.width, lipgloss.Center, modal)
 }
 
 func nonEmptyOr(val, fallback string) string {
@@ -1819,4 +2388,3 @@ func minInt(a, b int) int {
 	}
 	return b
 }
-

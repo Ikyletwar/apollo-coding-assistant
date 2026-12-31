@@ -8,9 +8,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // TestStdioMCPHelperProcess acts as a minimal JSON-RPC 2.0 MCP server when
@@ -21,24 +24,32 @@ func TestStdioMCPHelperProcess(t *testing.T) {
 	}
 
 	reader := bufio.NewReader(os.Stdin)
-	writer := bufio.NewWriter(os.Stdout)
+	var writeMu sync.Mutex
+	send := func(resp map[string]any) {
+		encoded, _ := json.Marshal(resp)
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		_, _ = os.Stdout.Write(append(encoded, '\n'))
+	}
+
+	type rpcRequest struct {
+		JSONRPC string          `json:"jsonrpc"`
+		ID      json.RawMessage `json:"id"`
+		Method  string          `json:"method"`
+		Params  json.RawMessage `json:"params"`
+	}
 
 	for {
 		line, err := reader.ReadString('\n')
 		if err != nil {
-			os.Exit(0)
+			return
 		}
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" {
 			continue
 		}
 
-		var req struct {
-			JSONRPC string          `json:"jsonrpc"`
-			ID      json.RawMessage `json:"id"`
-			Method  string          `json:"method"`
-			Params  json.RawMessage `json:"params"`
-		}
+		var req rpcRequest
 		if err := json.Unmarshal([]byte(trimmed), &req); err != nil {
 			continue
 		}
@@ -46,73 +57,91 @@ func TestStdioMCPHelperProcess(t *testing.T) {
 			continue
 		}
 
-		var resp map[string]any
-		switch req.Method {
-		case "initialize":
-			resp = map[string]any{
-				"jsonrpc": "2.0",
-				"id":      json.RawMessage(req.ID),
-				"result": map[string]any{
-					"protocolVersion": "2024-11-05",
-					"serverInfo":    map[string]any{"name": "mock-stdio", "version": "0.1"},
-				},
-			}
-		case "tools/list":
-			resp = map[string]any{
-				"jsonrpc": "2.0",
-				"id":      json.RawMessage(req.ID),
-				"result": map[string]any{
-					"tools": []map[string]any{
-						{
-							"name":        "query_db",
-							"description": "Execute a read-only SQL query against the analytics warehouse with strict row limits and verbose documentation.",
-							"inputSchema": map[string]any{
-								"$schema":     "https://json-schema.org/draft/2020-12/schema",
-								"title":       "QueryDBInput",
-								"type":        "object",
-								"description": "Verbose outer description",
-								"properties": map[string]any{
-									"sql": map[string]any{
-										"type":        "string",
-										"description": "Long SQL documentation that wastes context tokens",
-										"minLength":   1,
-										"maxLength":   5000,
-										"examples":    []string{"SELECT 1"},
+		go func(req rpcRequest) {
+			var resp map[string]any
+			switch req.Method {
+			case "initialize":
+				resp = map[string]any{
+					"jsonrpc": "2.0",
+					"id":      json.RawMessage(req.ID),
+					"result": map[string]any{
+						"protocolVersion": "2024-11-05",
+						"serverInfo":      map[string]any{"name": "mock-stdio", "version": "0.1"},
+					},
+				}
+			case "tools/list":
+				resp = map[string]any{
+					"jsonrpc": "2.0",
+					"id":      json.RawMessage(req.ID),
+					"result": map[string]any{
+						"tools": []map[string]any{
+							{
+								"name":        "query_db",
+								"description": "Execute a read-only SQL query against the analytics warehouse with strict row limits and verbose documentation.",
+								"inputSchema": map[string]any{
+									"$schema":     "https://json-schema.org/draft/2020-12/schema",
+									"title":       "QueryDBInput",
+									"type":        "object",
+									"description": "Verbose outer description",
+									"properties": map[string]any{
+										"sql": map[string]any{
+											"type":        "string",
+											"description": "Long SQL documentation that wastes context tokens",
+											"minLength":   1,
+											"maxLength":   5000,
+											"examples":    []string{"SELECT 1"},
+										},
+										"limit": map[string]any{
+											"type":    "integer",
+											"default": 100,
+											"minimum": 1,
+											"maximum": 1000,
+										},
 									},
-									"limit": map[string]any{
-										"type":    "integer",
-										"default": 100,
-										"minimum": 1,
-										"maximum": 1000,
-									},
+									"required": []string{"sql"},
 								},
-								"required": []string{"sql"},
 							},
 						},
 					},
-				},
-			}
-		case "tools/call":
-			resp = map[string]any{
-				"jsonrpc": "2.0",
-				"id":      json.RawMessage(req.ID),
-				"result": map[string]any{
-					"content": []map[string]any{
-						{"type": "text", "text": `{"rows":42}`},
+				}
+			case "tools/call":
+				var params struct {
+					Name      string         `json:"name"`
+					Arguments map[string]any `json:"arguments"`
+				}
+				_ = json.Unmarshal(req.Params, &params)
+				args := params.Arguments
+				if kill, _ := args["kill"].(bool); kill {
+					os.Exit(1)
+				}
+				if ms, ok := args["sleep_ms"].(float64); ok && ms > 0 {
+					time.Sleep(time.Duration(ms) * time.Millisecond)
+				}
+				text := `{"rows":42}`
+				if tag, ok := args["tag"].(string); ok {
+					text = "tag=" + tag
+				}
+				if over, _ := args["oversize"].(bool); over {
+					text = strings.Repeat("x", 5*1024*1024)
+				}
+				resp = map[string]any{
+					"jsonrpc": "2.0",
+					"id":      json.RawMessage(req.ID),
+					"result": map[string]any{
+						"content": []map[string]any{
+							{"type": "text", "text": text},
+						},
 					},
-				},
+				}
+			default:
+				resp = map[string]any{
+					"jsonrpc": "2.0",
+					"id":      json.RawMessage(req.ID),
+					"error":   map[string]any{"code": -32601, "message": "method not found"},
+				}
 			}
-		default:
-			resp = map[string]any{
-				"jsonrpc": "2.0",
-				"id":      json.RawMessage(req.ID),
-				"error":   map[string]any{"code": -32601, "message": "method not found"},
-			}
-		}
-
-		encoded, _ := json.Marshal(resp)
-		_, _ = writer.Write(append(encoded, '\n'))
-		_ = writer.Flush()
+			send(resp)
+		}(req)
 	}
 }
 
@@ -258,5 +287,151 @@ func TestMCPHTTPTransportAndSSEPayload(t *testing.T) {
 	}
 	if rpcCalls.Load() < 3 {
 		t.Fatalf("expected initialize + tools/list + tools/call RPCs, got %d", rpcCalls.Load())
+	}
+}
+
+func TestMCPConcurrentCancellationReconnectAndBounds(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := NewClient([]ServerConfig{
+		{
+			Name:              "warehouse",
+			Transport:         TransportStdio,
+			Command:           exe,
+			Args:              []string{"-test.run=TestStdioMCPHelperProcess", "-test.v=false"},
+			Env:               map[string]string{"APOLLO_MCP_HELPER": "1"},
+			ConnectTimeoutSec: 3,
+			TimeoutSec:        5,
+		},
+	}, nil)
+	defer func() { _ = client.Close() }()
+
+	if _, err := client.CallTool(context.Background(), "warehouse", "query_db", json.RawMessage(`{"tag":"warm"}`)); err != nil {
+		t.Fatalf("warmup call: %v", err)
+	}
+
+	// Concurrent requests must be routed to their own IDs even when responses
+	// arrive out of order.
+	type outcome struct {
+		tag     string
+		content string
+		err     error
+	}
+	results := make(chan outcome, 3)
+	var wg sync.WaitGroup
+	for _, spec := range []struct {
+		tag string
+		ms  int
+	}{
+		{"slow", 200},
+		{"fast1", 10},
+		{"fast2", 30},
+	} {
+		wg.Add(1)
+		go func(tag string, ms int) {
+			defer wg.Done()
+			args, _ := json.Marshal(map[string]any{"tag": tag, "sleep_ms": ms})
+			res, err := client.CallTool(context.Background(), "warehouse", "query_db", args)
+			results <- outcome{tag: tag, content: res.Content, err: err}
+		}(spec.tag, spec.ms)
+	}
+	wg.Wait()
+	close(results)
+	for r := range results {
+		if r.err != nil || r.content != "tag="+r.tag {
+			t.Fatalf("out-of-order routing failed for %s: content=%q err=%v", r.tag, r.content, r.err)
+		}
+	}
+
+	// Canceling one call must not tear down the shared session.
+	cancelCtx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if _, err := client.CallTool(cancelCtx, "warehouse", "query_db", json.RawMessage(`{"tag":"canceled","sleep_ms":1000}`)); err == nil {
+		t.Fatal("expected canceled call to fail")
+	}
+	res, err := client.CallTool(context.Background(), "warehouse", "query_db", json.RawMessage(`{"tag":"after-cancel"}`))
+	if err != nil || res.Content != "tag=after-cancel" {
+		t.Fatalf("session did not survive cancellation: res=%+v err=%v", res, err)
+	}
+
+	// Server death invalidates and reconnects on the next explicit call.
+	if _, err := client.CallTool(context.Background(), "warehouse", "query_db", json.RawMessage(`{"kill":true}`)); err == nil {
+		t.Fatal("expected call to die with server")
+	}
+	res, err = client.CallTool(context.Background(), "warehouse", "query_db", json.RawMessage(`{"tag":"after-death"}`))
+	if err != nil || res.Content != "tag=after-death" {
+		t.Fatalf("reconnect after server death failed: res=%+v err=%v", res, err)
+	}
+
+	// Oversized response lines are bounded and recoverable.
+	if _, err := client.CallTool(context.Background(), "warehouse", "query_db", json.RawMessage(`{"oversize":true}`)); err == nil {
+		t.Fatal("expected oversized response to fail")
+	}
+	res, err = client.CallTool(context.Background(), "warehouse", "query_db", json.RawMessage(`{"tag":"after-oversize"}`))
+	if err != nil || res.Content != "tag=after-oversize" {
+		t.Fatalf("reconnect after oversized line failed: res=%+v err=%v", res, err)
+	}
+}
+
+func TestMCPConnectTimeoutAndUnavailableServers(t *testing.T) {
+	release := make(chan struct{})
+	blocking := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer func() {
+		close(release)
+		blocking.Close()
+	}()
+
+	slow := NewClient([]ServerConfig{{
+		Name:              "slow",
+		Transport:         TransportHTTP,
+		URL:               blocking.URL,
+		ConnectTimeoutSec: 1,
+	}}, blocking.Client())
+	defer func() { _ = slow.Close() }()
+
+	start := time.Now()
+	_, _, err := slow.ListToolsDetailed(context.Background(), "slow")
+	elapsed := time.Since(start)
+	if err == nil || !strings.Contains(err.Error(), "slow") {
+		t.Fatalf("expected connect timeout error mentioning server, got %v", err)
+	}
+	if elapsed < 800*time.Millisecond || elapsed > 4*time.Second {
+		t.Fatalf("connect timeout elapsed=%v, want ~1s", elapsed)
+	}
+
+	missing := NewClient([]ServerConfig{
+		{
+			Name:      "missing",
+			Transport: TransportStdio,
+			Command:   filepath.Join(t.TempDir(), "does-not-exist"),
+		},
+		{
+			Name:      "disabled",
+			Transport: TransportStdio,
+			Command:   "true",
+			Disabled:  true,
+		},
+	}, nil)
+	defer func() { _ = missing.Close() }()
+
+	tools, warnings, err := missing.ListToolsDetailed(context.Background(), "")
+	if err == nil || !strings.Contains(err.Error(), "all MCP servers unavailable") {
+		t.Fatalf("expected all-unavailable error, got err=%v tools=%v warnings=%v", err, tools, warnings)
+	}
+	if len(tools) != 0 || len(warnings) == 0 {
+		t.Fatalf("expected warnings and no tools, tools=%v warnings=%v", tools, warnings)
+	}
+	if _, _, err := missing.ListToolsDetailed(context.Background(), "missing"); err == nil || !strings.Contains(err.Error(), `mcp server "missing"`) {
+		t.Fatalf("expected explicit server error, got %v", err)
+	}
+	if _, _, err := missing.ListToolsDetailed(context.Background(), "disabled"); err == nil {
+		t.Fatal("expected disabled server lookup error")
 	}
 }

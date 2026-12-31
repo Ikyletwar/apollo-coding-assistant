@@ -69,3 +69,103 @@ func TestLoadRejectsInvalidConfiguration(t *testing.T) {
 		})
 	}
 }
+
+func TestConfigRuntimeLimitsPermissionModeAndModelCapabilities(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	input := `{
+  "provider": "p",
+  "model": "m",
+  "permission_mode": "plan",
+  "verify_commands": ["go test ./..."],
+  "max_iterations": 12,
+  "max_tool_calls": 34,
+  "run_timeout_sec": 90,
+  "token_budget": 50000,
+  "context_window": 64000,
+  "max_output_tokens": 2048,
+  "mcp_servers": {"srv": {"type": "stdio", "command": "x", "connect_timeout_sec": 3}},
+  "models": {"m": {"context_window": 32000, "max_output_tokens": 1024, "api": "responses", "supports_tools": false, "supports_streaming": true}}
+}`
+	if err := os.WriteFile(path, []byte(input), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.PermissionMode != "plan" || len(cfg.VerifyCommands) != 1 || cfg.MaxIterations != 12 || cfg.MaxToolCalls != 34 || cfg.RunTimeoutSec != 90 || cfg.TokenBudget != 50000 {
+		t.Fatalf("runtime config not loaded: %+v", cfg)
+	}
+	if cfg.MCPServers["srv"].ConnectTimeoutSec != 3 {
+		t.Fatalf("mcp connect timeout not loaded: %+v", cfg.MCPServers["srv"])
+	}
+	if got := cfg.EffectiveContextWindow("m", 128000); got != 32000 {
+		t.Fatalf("per-model context window=%d want 32000", got)
+	}
+	if got := cfg.EffectiveContextWindow("other", 128000); got != 64000 {
+		t.Fatalf("global context window=%d want 64000", got)
+	}
+	if got := cfg.EffectiveMaxOutputTokens("m", 4096); got != 1024 {
+		t.Fatalf("per-model max output=%d want 1024", got)
+	}
+	if got := cfg.EffectiveMaxOutputTokens("other", 4096); got != 2048 {
+		t.Fatalf("global max output=%d want 2048", got)
+	}
+	profile := cfg.Models["m"]
+	if profile.API != "responses" || profile.SupportsTools == nil || *profile.SupportsTools || profile.SupportsStreaming == nil || !*profile.SupportsStreaming {
+		t.Fatalf("model capability fields not loaded: %+v", profile)
+	}
+}
+
+func TestInferContextWindowFamilies(t *testing.T) {
+	cases := map[string]int{
+		"openai/gpt-6-luna":           1_000_000,
+		"openai/gpt-5.6-sol":          1_000_000,
+		"gpt-4.1":                     1_047_576,
+		"gpt-4o":                      128_000,
+		"anthropic/claude-sonnet-4":   200_000,
+		"claude-sonnet-4[1m]":         1_000_000,
+		"deepseek/deepseek-v4.1":      1_000_000,
+		"moonshot/kimi-k3":            1_000_000,
+		"zai/glm-5.3":                 1_000_000,
+		"minimax/minimax-m3.1":        1_000_000,
+		"google/gemini-2.5-pro":       1_000_000,
+		"tokenrouterai/stabil-openai": 200_000,
+		"totally-unknown-model":       0,
+	}
+	for model, want := range cases {
+		if got := InferContextWindow(model); got != want {
+			t.Errorf("InferContextWindow(%q) = %d, want %d", model, got, want)
+		}
+	}
+}
+
+func TestEffectiveContextWindowAutoDetectionAndPrecedence(t *testing.T) {
+	cfg := Default()
+	if got := cfg.EffectiveContextWindow("openai/gpt-6-luna", 0); got != 1_000_000 {
+		t.Fatalf("inferred context window = %d, want 1000000", got)
+	}
+	if got := cfg.EffectiveContextWindow("unknown-model", 0); got != 128000 {
+		t.Fatalf("unknown model fallback = %d, want 128000", got)
+	}
+	if got := cfg.EffectiveContextWindow("unknown-model", 4096); got != 4096 {
+		t.Fatalf("explicit fallback = %d, want 4096", got)
+	}
+
+	cfg.DetectedContextWindows = map[string]int{"openai/gpt-6-luna": 640000}
+	if got := cfg.EffectiveContextWindow("openai/gpt-6-luna", 0); got != 640000 {
+		t.Fatalf("detected context window = %d, want 640000", got)
+	}
+	if got := cfg.EffectiveContextWindow("openai/gpt-6-luna", 2048); got != 2048 {
+		t.Fatalf("caller fallback should beat detected metadata, got %d", got)
+	}
+
+	cfg.ContextWindow = 32000
+	if got := cfg.EffectiveContextWindow("openai/gpt-6-luna", 0); got != 32000 {
+		t.Fatalf("global config context window = %d, want 32000", got)
+	}
+	cfg.Models["openai/gpt-6-luna"] = ThinkingProfile{ContextWindow: 16000}
+	if got := cfg.EffectiveContextWindow("openai/gpt-6-luna", 0); got != 16000 {
+		t.Fatalf("per-model config context window = %d, want 16000", got)
+	}
+}

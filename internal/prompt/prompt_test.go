@@ -206,3 +206,237 @@ func TestScanProjectAndGenerateInit(t *testing.T) {
 		t.Fatalf("written file mismatch: got %q want %q", string(diskData), out)
 	}
 }
+
+func TestAGENTSHierarchyAndPrecedence(t *testing.T) {
+	globalDir := t.TempDir()
+	repo := t.TempDir()
+	// Create a git boundary at repo and invoke from a nested subdirectory.
+	if err := os.MkdirAll(filepath.Join(repo, ".git"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	sub := filepath.Join(repo, "pkg", "sub")
+	if err := os.MkdirAll(sub, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(globalDir, "AGENTS.md"), []byte("GLOBAL-AGENTS"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Legacy names must lose to AGENTS.md in the same directory.
+	if err := os.WriteFile(filepath.Join(globalDir, "AGENT.md"), []byte("GLOBAL-LEGACY"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "AGENTS.md"), []byte("ROOT-AGENTS"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "CLAUDE.md"), []byte("ROOT-CLAUDE-IGNORED"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "pkg", "AGENT.md"), []byte("PKG-AGENT"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "CRUSH.md"), []byte("SUB-CRUSH"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	inst, err := LoadInstructions(globalDir, sub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inst.ProjectSource != "AGENTS.md" {
+		t.Fatalf("primary project source = %q, want AGENTS.md", inst.ProjectSource)
+	}
+	var got []string
+	for _, f := range inst.ProjectFiles {
+		got = append(got, f.Content)
+	}
+	want := []string{"ROOT-AGENTS", "PKG-AGENT", "SUB-CRUSH"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("nested order = %v, want %v", got, want)
+	}
+	for _, f := range inst.ProjectFiles {
+		if f.Content == "ROOT-CLAUDE-IGNORED" {
+			t.Fatal("lower-precedence CLAUDE.md loaded alongside AGENTS.md")
+		}
+	}
+
+	sp, err := Build(BuildOptions{GlobalConfigDir: globalDir, ProjectRoot: sub})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, wantText := range []string{"GLOBAL-AGENTS", "ROOT-AGENTS", "PKG-AGENT", "SUB-CRUSH", "(Lower Authority than Harness)"} {
+		if !strings.Contains(sp.CacheablePrefix, wantText) {
+			t.Fatalf("cacheable prompt missing %q:\n%s", wantText, sp.CacheablePrefix)
+		}
+	}
+	if strings.Contains(sp.CacheablePrefix, "GLOBAL-LEGACY") || strings.Contains(sp.CacheablePrefix, "ROOT-CLAUDE-IGNORED") {
+		t.Fatalf("prompt included shadowed instruction files:\n%s", sp.CacheablePrefix)
+	}
+}
+
+func TestInstructionBudgetTruncation(t *testing.T) {
+	globalDir := t.TempDir()
+	repo := t.TempDir()
+	big := strings.Repeat("0123456789 abcdefghij\n", 2000)
+	if err := os.WriteFile(filepath.Join(repo, "AGENTS.md"), []byte(big), 0644); err != nil {
+		t.Fatal(err)
+	}
+	sp, err := Build(BuildOptions{
+		GlobalConfigDir:      globalDir,
+		ProjectRoot:          repo,
+		MaxInstructionTokens: 80,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sp.Truncated || !sp.Instructions.Truncated {
+		t.Fatalf("expected truncation flags, sp=%v inst=%v", sp.Truncated, sp.Instructions.Truncated)
+	}
+	content := sp.Instructions.ProjectFiles[0].Content
+	if len(content) > 1000 {
+		t.Fatalf("bounded instruction unexpectedly large: %d bytes", len(content))
+	}
+	if !strings.Contains(content, "truncated to fit instruction token budget") {
+		t.Fatalf("expected truncation marker in content: %q", content)
+	}
+	if len(sp.CacheablePrefix) >= len(big) {
+		t.Fatalf("prompt was not bounded: %d >= %d", len(sp.CacheablePrefix), len(big))
+	}
+}
+
+func TestSkillsIndexMalformedTraversalAndResources(t *testing.T) {
+	globalDir := t.TempDir()
+	projectDir := t.TempDir()
+
+	// Standard skill with resources and nested metadata.
+	skillDir := filepath.Join(projectDir, ".apollo", "skills", "review")
+	if err := os.MkdirAll(filepath.Join(skillDir, "references"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	skillBody := `---
+name: review
+description: >
+  Review code changes carefully
+  before merge
+license: MIT
+allowed-tools: [read_file, grep]
+metadata:
+  owner: platform
+---
+# Review Body
+SECRET_BODY_TOKEN
+`
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte(skillBody), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "references", "checklist.md"), []byte(strings.Repeat("check\n", 100)), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Malformed skill must not abort discovery.
+	badDir := filepath.Join(projectDir, ".apollo", "skills", "broken")
+	if err := os.MkdirAll(badDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(badDir, "SKILL.md"), []byte("---\nname: broken\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Symlink skill directory escaping project skills root must be skipped.
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "SKILL.md"), []byte("---\nname: escape\ndescription: evil\n---\nEVIL"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(projectDir, ".apollo", "skills", "escape")); err != nil {
+		t.Fatal(err)
+	}
+
+	// SKILLS.md index may point to a custom in-scope relative path.
+	customDir := filepath.Join(projectDir, ".apollo", "custom", "lint")
+	if err := os.MkdirAll(customDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(customDir, "SKILL.md"), []byte("---\nname: lint\ndescription: Custom lint skill\n---\nLINT_BODY"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projectDir, "SKILLS.md"), []byte("# Skills\n- [lint](.apollo/custom/lint/SKILL.md)\n- [missing](does-not-exist)\n- [escape-index](../../outside/SKILL.md)\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	report, err := DiscoverSkillsReport(globalDir, projectDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := map[string]SkillMeta{}
+	for _, sk := range report.Skills {
+		names[sk.Name] = sk
+	}
+	if _, ok := names["review"]; !ok {
+		t.Fatalf("review skill missing: %+v", report)
+	}
+	if _, ok := names["lint"]; !ok {
+		t.Fatalf("indexed lint skill missing: %+v", report)
+	}
+	if _, ok := names["broken"]; ok {
+		t.Fatal("malformed skill was not skipped")
+	}
+	if _, ok := names["escape"]; ok {
+		t.Fatal("symlink-escaping skill was not skipped")
+	}
+	if _, ok := names["escape-index"]; ok {
+		t.Fatal("index traversal skill was not skipped")
+	}
+	if len(report.Warnings) == 0 {
+		t.Fatal("expected warnings for malformed/symlink/index issues")
+	}
+	rev := names["review"]
+	if rev.Description != "Review code changes carefully before merge" {
+		t.Fatalf("folded description = %q", rev.Description)
+	}
+	if rev.License != "MIT" || len(rev.AllowedTools) != 2 || rev.Metadata["owner"] != "platform" {
+		t.Fatalf("frontmatter metadata not parsed: %+v", rev)
+	}
+	foundResource := false
+	for _, r := range rev.Resources {
+		if r.Path == "references/checklist.md" {
+			foundResource = true
+		}
+	}
+	if !foundResource {
+		t.Fatalf("resources = %+v", rev.Resources)
+	}
+
+	// Progressive disclosure: Build includes metadata only, never the body.
+	sp, err := Build(BuildOptions{GlobalConfigDir: globalDir, ProjectRoot: projectDir, Skills: report.Skills})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(sp.CacheablePrefix, "- review: Review code changes carefully before merge") {
+		t.Fatalf("skill index missing description:\n%s", sp.CacheablePrefix)
+	}
+	if strings.Contains(sp.CacheablePrefix, "SECRET_BODY_TOKEN") {
+		t.Fatalf("skill body leaked into prompt index:\n%s", sp.CacheablePrefix)
+	}
+	full, err := LoadSkill(globalDir, projectDir, "review")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(full.Body, "SECRET_BODY_TOKEN") {
+		t.Fatalf("loaded skill body missing: %q", full.Body)
+	}
+
+	// Resource output is bounded.
+	res, truncated, err := LoadSkillResource(globalDir, projectDir, "review", "references/checklist.md", 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !truncated || len(res) > 200 || !strings.Contains(res, "truncated to fit output budget") {
+		t.Fatalf("resource not bounded: truncated=%v len=%d content=%q", truncated, len(res), res)
+	}
+
+	// Traversal and absolute resource paths are rejected.
+	for _, bad := range []string{"../SKILL.md", "../../etc/passwd", "/etc/passwd", "references/../../outside"} {
+		if _, _, err := LoadSkillResource(globalDir, projectDir, "review", bad, 1024); err == nil {
+			t.Fatalf("expected traversal rejection for %q", bad)
+		}
+	}
+}

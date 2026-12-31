@@ -58,29 +58,108 @@ type SubagentRunner interface {
 
 // TaskToolConfig configures the isolated single-level sub-agent tool.
 type TaskToolConfig struct {
-	Registry      *Registry
-	Runner        SubagentRunner
-	DefaultModel  string
-	SubagentModel string
+	Registry              *Registry
+	Runner                SubagentRunner
+	DefaultModel          string
+	SubagentModel         string
+	MaxIterations         int
+	InheritedSystemPrefix string
+	InheritedSystemSuffix string
 }
 
 // TaskTool spawns an isolated sub-agent (MaxDepth = 1, anti-recursion, max 10
 // iterations) supporting parallel invocations and "explore" or "worker" modes.
 type TaskTool struct {
-	registry      *Registry
-	runner        SubagentRunner
-	defaultModel  string
-	subagentModel string
+	registry              *Registry
+	runner                SubagentRunner
+	defaultModel          string
+	subagentModel         string
+	maxIterations         int
+	mu                    sync.RWMutex
+	inheritedSystemPrefix string
+	inheritedSystemSuffix string
 }
 
 // NewTaskTool constructs a TaskTool with safe defaults.
 func NewTaskTool(cfg TaskToolConfig) *TaskTool {
-	return &TaskTool{
-		registry:      cfg.Registry,
-		runner:        cfg.Runner,
-		defaultModel:  strings.TrimSpace(cfg.DefaultModel),
-		subagentModel: strings.TrimSpace(cfg.SubagentModel),
+	maxIter := cfg.MaxIterations
+	if maxIter <= 0 {
+		maxIter = MaxSubagentIterations
 	}
+	return &TaskTool{
+		registry:              cfg.Registry,
+		runner:                cfg.Runner,
+		defaultModel:          strings.TrimSpace(cfg.DefaultModel),
+		subagentModel:         strings.TrimSpace(cfg.SubagentModel),
+		maxIterations:         maxIter,
+		inheritedSystemPrefix: strings.TrimSpace(cfg.InheritedSystemPrefix),
+		inheritedSystemSuffix: strings.TrimSpace(cfg.InheritedSystemSuffix),
+	}
+}
+
+// SetInheritedSystemPrompt updates the harness/instruction/skill context that
+// child sub-agents inherit. Parent instructions are bounded by prompt.Build
+// before reaching this point and remain lower-authority than harness policy.
+func (t *TaskTool) SetInheritedSystemPrompt(prefix, suffix string) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.inheritedSystemPrefix = strings.TrimSpace(prefix)
+	t.inheritedSystemSuffix = strings.TrimSpace(suffix)
+	t.mu.Unlock()
+}
+
+func (t *TaskTool) inheritedPrompt() (string, string) {
+	if t == nil {
+		return "", ""
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.inheritedSystemPrefix, t.inheritedSystemSuffix
+}
+
+// SetMaxIterations updates the per-subagent loop cap for subsequent calls.
+func (t *TaskTool) SetMaxIterations(n int) {
+	if t == nil || n <= 0 {
+		return
+	}
+	t.mu.Lock()
+	t.maxIterations = n
+	t.mu.Unlock()
+}
+
+// SetModels updates the default and dedicated sub-agent model IDs. Called
+// whenever the parent model switches so subagents use the same configuration.
+func (t *TaskTool) SetModels(defaultModel, subagentModel string) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.defaultModel = strings.TrimSpace(defaultModel)
+	t.subagentModel = strings.TrimSpace(subagentModel)
+	t.mu.Unlock()
+}
+
+func (t *TaskTool) models() (string, string) {
+	if t == nil {
+		return "", ""
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.defaultModel, t.subagentModel
+}
+
+func (t *TaskTool) iterationLimit() int {
+	if t == nil {
+		return MaxSubagentIterations
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if t.maxIterations <= 0 {
+		return MaxSubagentIterations
+	}
+	return t.maxIterations
 }
 
 func (t *TaskTool) Spec() provider.ToolSpec {
@@ -136,22 +215,38 @@ func (t *TaskTool) Execute(ctx context.Context, sess *SessionContext, args json.
 
 	model := strings.TrimSpace(in.Model)
 	if model == "" {
-		model = t.subagentModel
-	}
-	if model == "" {
-		model = t.defaultModel
+		defaultModel, subagentModel := t.models()
+		model = subagentModel
+		if model == "" {
+			model = defaultModel
+		}
 	}
 
 	childSess := newChildSubagentContext(sess)
 	allowedTools, allowedMap := t.selectSubagentTools(subMode)
 	sysPrompt := buildSubagentSystemPrompt(subMode, sess)
+	if inheritedPrefix, inheritedSuffix := t.inheritedPrompt(); inheritedPrefix != "" || inheritedSuffix != "" {
+		var b strings.Builder
+		if inheritedPrefix != "" {
+			b.WriteString(inheritedPrefix)
+			b.WriteString("\n\n")
+		}
+		b.WriteString("# Sub-Agent Role\n")
+		b.WriteString(sysPrompt)
+		if inheritedSuffix != "" {
+			b.WriteString("\n\n")
+			b.WriteString(inheritedSuffix)
+		}
+		sysPrompt = strings.TrimSpace(b.String())
+	}
+	maxIterations := t.iterationLimit()
 
 	// Isolated conversation history per sub-agent invocation.
 	msgs := []provider.Message{
 		{Role: provider.RoleUser, Content: promptText},
 	}
 
-	for iter := 1; iter <= MaxSubagentIterations; iter++ {
+	for iter := 1; iter <= maxIterations; iter++ {
 		if err := ctx.Err(); err != nil {
 			return ExecResult{
 				IsError: true,
@@ -181,7 +276,8 @@ func (t *TaskTool) Execute(ctx context.Context, sess *SessionContext, args json.
 			}
 			return ExecResult{
 				Output:  finalText,
-				Summary: fmt.Sprintf("Task (%s, %d/%d iters)", subMode, iter, MaxSubagentIterations),
+				Summary: fmt.Sprintf("Task (%s, %d/%d iters)", subMode, iter, maxIterations),
+				Mutated: subMode == SubagentWorker,
 			}, nil
 		}
 
@@ -200,17 +296,17 @@ func (t *TaskTool) Execute(ctx context.Context, sess *SessionContext, args json.
 
 	return ExecResult{
 		IsError: true,
-		Output:  fmt.Sprintf("sub-agent reached maximum iteration limit (%d) without a final response", MaxSubagentIterations),
-		Summary: fmt.Sprintf("Task (%s) max %d iters", subMode, MaxSubagentIterations),
+		Output:  fmt.Sprintf("sub-agent reached maximum iteration limit (%d) without a final response", maxIterations),
+		Summary: fmt.Sprintf("Task (%s) max %d iters", subMode, maxIterations),
 	}, nil
 }
 
 func newChildSubagentContext(parent *SessionContext) *SessionContext {
 	if parent == nil {
 		return &SessionContext{
-			Mode:   ModeNormal,
-			Depth:  MaxSubagentDepth,
-			reads:  make(map[string]FileReadState),
+			Mode:  ModeNormal,
+			Depth: MaxSubagentDepth,
+			reads: make(map[string]FileReadState),
 		}
 	}
 	return &SessionContext{

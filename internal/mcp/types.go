@@ -20,17 +20,18 @@ const (
 // ServerConfig defines a single external MCP server. Nothing is spawned or
 // dialed until on-demand discovery or tool execution is requested.
 type ServerConfig struct {
-	Name        string            `json:"name"`
-	Transport   Transport         `json:"transport"`
-	Command     string            `json:"command,omitempty"`      // stdio: executable path or name
-	Args        []string          `json:"args,omitempty"`         // stdio: command arguments
-	Env         map[string]string `json:"env,omitempty"`          // stdio: extra environment variables
-	Dir         string            `json:"dir,omitempty"`          // stdio: optional working directory
-	URL         string            `json:"url,omitempty"`          // http: MCP endpoint URL
-	Headers     map[string]string `json:"headers,omitempty"`      // http: static headers (e.g. Authorization)
-	TimeoutSec  int               `json:"timeout_sec,omitempty"`  // per-call timeout (default 30s)
-	Disabled    bool              `json:"disabled,omitempty"`     // skip server when true
-	MaxDescLen  int               `json:"max_desc_len,omitempty"` // stripped description cap (default 160)
+	Name              string            `json:"name"`
+	Transport         Transport         `json:"transport"`
+	Command           string            `json:"command,omitempty"`             // stdio: executable path or name
+	Args              []string          `json:"args,omitempty"`                // stdio: command arguments
+	Env               map[string]string `json:"env,omitempty"`                 // stdio: extra environment variables
+	Dir               string            `json:"dir,omitempty"`                 // stdio: optional working directory
+	URL               string            `json:"url,omitempty"`                 // http: MCP endpoint URL
+	Headers           map[string]string `json:"headers,omitempty"`             // http: static headers (e.g. Authorization)
+	TimeoutSec        int               `json:"timeout_sec,omitempty"`         // per-call timeout (default 30s)
+	ConnectTimeoutSec int               `json:"connect_timeout_sec,omitempty"` // initialize/handshake timeout (default 10s)
+	Disabled          bool              `json:"disabled,omitempty"`            // skip server when true
+	MaxDescLen        int               `json:"max_desc_len,omitempty"`        // stripped description cap (default 160)
 }
 
 func (c ServerConfig) effectiveTimeout() time.Duration {
@@ -38,6 +39,16 @@ func (c ServerConfig) effectiveTimeout() time.Duration {
 		return time.Duration(c.TimeoutSec) * time.Second
 	}
 	return 30 * time.Second
+}
+
+func (c ServerConfig) effectiveConnectTimeout() time.Duration {
+	if c.ConnectTimeoutSec > 0 {
+		return time.Duration(c.ConnectTimeoutSec) * time.Second
+	}
+	if c.TimeoutSec > 0 && time.Duration(c.TimeoutSec)*time.Second < 10*time.Second {
+		return time.Duration(c.TimeoutSec) * time.Second
+	}
+	return 10 * time.Second
 }
 
 func (c ServerConfig) effectiveMaxDesc() int {

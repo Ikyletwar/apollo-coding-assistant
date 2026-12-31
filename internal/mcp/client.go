@@ -5,31 +5,37 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"os/exec"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
+	"time"
 )
 
 const (
 	defaultMCPProtocolVersion = "2024-11-05"
-	maxMCPResponseBytes         = 4 * 1024 * 1024
+	maxMCPResponseBytes       = 4 * 1024 * 1024
+	maxMCPPaginationPages     = 64
 )
 
 // DefaultClient implements Client with per-server lazy initialization,
-// concurrency-safe JSON-RPC framing over stdio or HTTP, and schema stripping
-// to minimize prompt token overhead.
+// concurrency-safe JSON-RPC framing over stdio or HTTP, request-ID routing,
+// reconnect recovery, and schema stripping to minimize prompt token overhead.
 type DefaultClient struct {
 	mu         sync.RWMutex
 	configs    map[string]ServerConfig
 	order      []string
 	sessions   map[string]*serverSession
 	httpClient *http.Client
+	closed     bool
 }
 
 // NewClient constructs a lazy MCP client from server configurations.
@@ -88,25 +94,69 @@ func sanitizeIdent(s string) string {
 }
 
 // ListTools lazily connects and fetches tool summaries from enabled servers.
+// For a single explicit server an error is returned directly; when listing all
+// servers, unavailable servers are skipped as long as at least one succeeds.
 func (c *DefaultClient) ListTools(ctx context.Context, serverName string) ([]ToolSummary, error) {
-	targets, err := c.selectServers(serverName)
+	tools, _, err := c.ListToolsDetailed(ctx, serverName)
+	return tools, err
+}
+
+// ListToolsDetailed is ListTools plus non-fatal per-server unavailability
+// warnings. It supports graceful degradation when some servers are offline.
+func (c *DefaultClient) ListToolsDetailed(ctx context.Context, serverName string) ([]ToolSummary, []string, error) {
+	targets, explicit, err := c.selectServers(serverName)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 
 	var all []ToolSummary
+	var warnings []string
+	var errs []string
+	seen := make(map[string]bool)
 	for _, cfg := range targets {
+		if ctx.Err() != nil {
+			if explicit {
+				return nil, warnings, ctx.Err()
+			}
+			warnings = append(warnings, fmt.Sprintf("mcp server %q skipped: %v", cfg.Name, ctx.Err()))
+			break
+		}
 		sess, err := c.ensureSession(ctx, cfg)
 		if err != nil {
-			return nil, fmt.Errorf("mcp server %q: %w", cfg.Name, err)
+			wrapped := fmt.Errorf("mcp server %q: %w", cfg.Name, err)
+			if explicit {
+				return nil, warnings, wrapped
+			}
+			errs = append(errs, wrapped.Error())
+			warnings = append(warnings, wrapped.Error())
+			continue
 		}
 		summaries, err := sess.listTools(ctx)
 		if err != nil {
-			return nil, fmt.Errorf("mcp server %q list tools: %w", cfg.Name, err)
+			wrapped := fmt.Errorf("mcp server %q list tools: %w", cfg.Name, err)
+			if explicit {
+				return nil, warnings, wrapped
+			}
+			errs = append(errs, wrapped.Error())
+			warnings = append(warnings, wrapped.Error())
+			continue
 		}
-		all = append(all, summaries...)
+		for _, sum := range summaries {
+			key := sum.Server + "\x00" + sum.Name
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			all = append(all, sum)
+		}
 	}
-	return all, nil
+	if len(all) == 0 && len(errs) > 0 {
+		return nil, warnings, fmt.Errorf("all MCP servers unavailable: %s", strings.Join(errs, "; "))
+	}
+	return all, warnings, nil
 }
 
 // CallTool lazily connects to serverName and invokes toolName with arguments.
@@ -118,6 +168,9 @@ func (c *DefaultClient) CallTool(ctx context.Context, serverName, toolName strin
 	tName := strings.TrimSpace(toolName)
 	if tName == "" {
 		return CallResult{}, fmt.Errorf("mcp tool name is required")
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 
 	c.mu.RLock()
@@ -137,19 +190,24 @@ func (c *DefaultClient) CallTool(ctx context.Context, serverName, toolName strin
 // Close closes all active MCP server sessions cleanly.
 func (c *DefaultClient) Close() error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.closed = true
+	sessions := make([]*serverSession, 0, len(c.sessions))
+	for name, sess := range c.sessions {
+		sessions = append(sessions, sess)
+		delete(c.sessions, name)
+	}
+	c.mu.Unlock()
 
 	var firstErr error
-	for name, sess := range c.sessions {
+	for _, sess := range sessions {
 		if err := sess.close(); err != nil && firstErr == nil {
-			firstErr = fmt.Errorf("close mcp %q: %w", name, err)
+			firstErr = err
 		}
-		delete(c.sessions, name)
 	}
 	return firstErr
 }
 
-func (c *DefaultClient) selectServers(serverName string) ([]ServerConfig, error) {
+func (c *DefaultClient) selectServers(serverName string) ([]ServerConfig, bool, error) {
 	target := strings.TrimSpace(serverName)
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -157,9 +215,9 @@ func (c *DefaultClient) selectServers(serverName string) ([]ServerConfig, error)
 	if target != "" {
 		cfg, ok := c.configs[target]
 		if !ok {
-			return nil, fmt.Errorf("mcp server %q is not configured or disabled", target)
+			return nil, true, fmt.Errorf("mcp server %q is not configured or disabled", target)
 		}
-		return []ServerConfig{cfg}, nil
+		return []ServerConfig{cfg}, true, nil
 	}
 
 	out := make([]ServerConfig, 0, len(c.order))
@@ -168,11 +226,15 @@ func (c *DefaultClient) selectServers(serverName string) ([]ServerConfig, error)
 			out = append(out, cfg)
 		}
 	}
-	return out, nil
+	return out, false, nil
 }
 
 func (c *DefaultClient) ensureSession(ctx context.Context, cfg ServerConfig) (*serverSession, error) {
 	c.mu.RLock()
+	if c.closed {
+		c.mu.RUnlock()
+		return nil, fmt.Errorf("mcp client is closed")
+	}
 	if existing, ok := c.sessions[cfg.Name]; ok {
 		c.mu.RUnlock()
 		if err := existing.ensureInitialized(ctx); err != nil {
@@ -183,6 +245,10 @@ func (c *DefaultClient) ensureSession(ctx context.Context, cfg ServerConfig) (*s
 	c.mu.RUnlock()
 
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil, fmt.Errorf("mcp client is closed")
+	}
 	if existing, ok := c.sessions[cfg.Name]; ok {
 		c.mu.Unlock()
 		if err := existing.ensureInitialized(ctx); err != nil {
@@ -200,45 +266,147 @@ func (c *DefaultClient) ensureSession(ctx context.Context, cfg ServerConfig) (*s
 	return sess, nil
 }
 
+type transportError struct{ err error }
+
+func (e *transportError) Error() string { return e.err.Error() }
+func (e *transportError) Unwrap() error { return e.err }
+
+func isTransportError(err error) bool {
+	var te *transportError
+	return errors.As(err, &te)
+}
+
+type rpcReply struct {
+	result json.RawMessage
+	err    error
+}
+
 type serverSession struct {
 	cfg        ServerConfig
 	httpClient *http.Client
 
-	initOnce sync.Once
-	initErr  error
-
-	ioMu       sync.Mutex
-	cmd        *exec.Cmd
-	stdin      io.WriteCloser
-	stdoutLine *bufio.Reader
-	nextID     atomic.Int64
-	sessionID  string // HTTP MCP session header if provided
-
-	toolsMu     sync.Mutex
-	cachedTools []ToolSummary
+	mu            sync.Mutex
+	ready         bool
+	initializing  bool
+	initDone      chan struct{}
+	lastInitErr   error
+	closing       bool
+	generation    int64
+	cmd           *exec.Cmd
+	stdin         io.WriteCloser
+	procDone      chan struct{}
+	procErr       error
+	readDone      chan struct{}
+	httpSessionID string
+	writeMu       sync.Mutex
+	pending       map[int64]chan rpcReply
+	nextID        atomic.Int64
+	toolsMu       sync.Mutex
+	cachedTools   []ToolSummary
 }
 
 func newServerSession(cfg ServerConfig, httpClient *http.Client) *serverSession {
 	return &serverSession{
 		cfg:        cfg,
 		httpClient: httpClient,
+		pending:    make(map[int64]chan rpcReply),
 	}
 }
 
 func (s *serverSession) ensureInitialized(ctx context.Context) error {
-	s.initOnce.Do(func() {
-		s.initErr = s.initialize(ctx)
-	})
-	return s.initErr
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		s.mu.Lock()
+		if s.closing {
+			s.mu.Unlock()
+			return fmt.Errorf("mcp session is closed")
+		}
+		if s.ready && s.aliveLocked() {
+			s.mu.Unlock()
+			return nil
+		}
+		if s.initializing {
+			done := s.initDone
+			s.mu.Unlock()
+			select {
+			case <-done:
+				s.mu.Lock()
+				lastErr := s.lastInitErr
+				ready := s.ready
+				s.mu.Unlock()
+				if ready {
+					return nil
+				}
+				if lastErr != nil {
+					return lastErr
+				}
+				continue
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		s.initializing = true
+		done := make(chan struct{})
+		s.initDone = done
+		s.mu.Unlock()
+
+		err := s.startAndInitialize(ctx)
+		if err != nil {
+			s.teardown(err)
+		}
+
+		s.mu.Lock()
+		s.initializing = false
+		s.lastInitErr = err
+		if err == nil {
+			s.ready = true
+		}
+		close(done)
+		s.mu.Unlock()
+		return err
+	}
 }
 
-func (s *serverSession) initialize(ctx context.Context) error {
+// aliveLocked must be called with s.mu held.
+func (s *serverSession) aliveLocked() bool {
+	if s.cfg.Transport != TransportStdio {
+		return s.ready
+	}
+	if s.stdin == nil || s.procDone == nil {
+		return false
+	}
+	select {
+	case <-s.procDone:
+		return false
+	default:
+		return true
+	}
+}
+
+func (s *serverSession) startAndInitialize(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.teardown(nil)
+
+	initParams := map[string]any{
+		"protocolVersion": defaultMCPProtocolVersion,
+		"capabilities":    map[string]any{},
+		"clientInfo": map[string]any{
+			"name":    "apollo",
+			"version": "1.0.0",
+		},
+	}
+
 	switch s.cfg.Transport {
 	case TransportStdio:
 		if strings.TrimSpace(s.cfg.Command) == "" {
 			return fmt.Errorf("stdio transport requires command")
 		}
 		cmd := exec.Command(s.cfg.Command, s.cfg.Args...)
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		if strings.TrimSpace(s.cfg.Dir) != "" {
 			cmd.Dir = s.cfg.Dir
 		}
@@ -259,42 +427,288 @@ func (s *serverSession) initialize(ctx context.Context) error {
 			return fmt.Errorf("stdout pipe: %w", err)
 		}
 		cmd.Stderr = io.Discard
-
 		if err := cmd.Start(); err != nil {
 			_ = stdin.Close()
 			_ = stdout.Close()
-			return fmt.Errorf("start stdio server: %w", err)
+			return &transportError{err: fmt.Errorf("start stdio server: %w", err)}
 		}
 
-		s.ioMu.Lock()
+		procDone := make(chan struct{})
+		readDone := make(chan struct{})
+		s.mu.Lock()
+		s.generation++
+		gen := s.generation
 		s.cmd = cmd
 		s.stdin = stdin
-		s.stdoutLine = bufio.NewReader(stdout)
-		s.ioMu.Unlock()
+		s.procDone = procDone
+		s.readDone = readDone
+		s.mu.Unlock()
+
+		go func(gen int64, procDone chan struct{}) {
+			waitErr := cmd.Wait()
+			s.mu.Lock()
+			if s.procDone == procDone {
+				s.procErr = waitErr
+				s.ready = false
+			}
+			s.mu.Unlock()
+			s.failPendingForGeneration(gen, &transportError{err: fmt.Errorf("mcp stdio process exited: %v", waitErr)})
+			close(procDone)
+		}(gen, procDone)
+		go s.readStdioLoop(gen, stdout, readDone)
 
 	case TransportHTTP:
 		if strings.TrimSpace(s.cfg.URL) == "" {
 			return fmt.Errorf("http transport requires url")
 		}
+		s.mu.Lock()
+		s.generation++
+		s.httpSessionID = ""
+		s.mu.Unlock()
 	default:
 		return fmt.Errorf("unsupported mcp transport %q", s.cfg.Transport)
 	}
 
-	initParams := map[string]any{
-		"protocolVersion": defaultMCPProtocolVersion,
-		"capabilities":    map[string]any{},
-		"clientInfo": map[string]any{
-			"name":    "apollo",
-			"version": "1.0.0",
-		},
-	}
-	if _, err := s.rpcCall(ctx, "initialize", initParams); err != nil {
-		_ = s.close()
+	initCtx, cancel := context.WithTimeout(ctx, s.cfg.effectiveConnectTimeout())
+	defer cancel()
+	if _, err := s.rpcRaw(initCtx, "initialize", initParams); err != nil {
 		return fmt.Errorf("initialize handshake: %w", err)
 	}
-	// Best-effort initialized notification (ignored if server rejects notifications).
-	_ = s.rpcNotify(ctx, "notifications/initialized", map[string]any{})
+	if err := s.rpcNotify(initCtx, "notifications/initialized", map[string]any{}); err != nil {
+		// Notifications are best-effort and often unanswered by servers.
+		if _, isTransport := err.(*transportError); isTransport {
+			return fmt.Errorf("initialized notification: %w", err)
+		}
+	}
+	s.mu.Lock()
+	s.ready = true
+	s.mu.Unlock()
 	return nil
+}
+
+// readBoundedLine reads one newline-delimited line up to max bytes without
+// allocating unbounded memory for a misbehaving server.
+func readBoundedLine(r *bufio.Reader, max int) ([]byte, error) {
+	var buf []byte
+	for {
+		chunk, err := r.ReadSlice('\n')
+		if len(buf)+len(chunk) > max {
+			// Drain the rest of the oversized line before returning an error.
+			if err == bufio.ErrBufferFull {
+				for err == bufio.ErrBufferFull {
+					_, err = r.ReadSlice('\n')
+				}
+			}
+			return nil, fmt.Errorf("stdio response line exceeds %d bytes", max)
+		}
+		buf = append(buf, chunk...)
+		if err == nil {
+			return buf, nil
+		}
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		if len(buf) > 0 {
+			return buf, err
+		}
+		return nil, err
+	}
+}
+
+func (s *serverSession) readStdioLoop(gen int64, stdout io.ReadCloser, readDone chan struct{}) {
+	defer close(readDone)
+	defer stdout.Close()
+	reader := bufio.NewReaderSize(stdout, 64*1024)
+	for {
+		line, err := readBoundedLine(reader, maxMCPResponseBytes)
+		if len(bytes.TrimSpace(line)) > 0 {
+			s.handleResponseLine(line)
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				err = io.ErrUnexpectedEOF
+			}
+			s.mu.Lock()
+			genMatch := s.generation == gen && !s.closing
+			s.mu.Unlock()
+			if genMatch {
+				terr := &transportError{err: fmt.Errorf("stdio reader closed: %w", err)}
+				s.invalidate(gen, terr)
+			}
+			return
+		}
+	}
+}
+
+func (s *serverSession) handleResponseLine(line []byte) {
+	trimmed := bytes.TrimSpace(line)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		// Skip non-JSON diagnostic lines emitted by some servers.
+		return
+	}
+	var msg struct {
+		ID     json.RawMessage `json:"id"`
+		Method string          `json:"method"`
+		Result json.RawMessage `json:"result"`
+		Error  *rpcError       `json:"error"`
+	}
+	if err := json.Unmarshal(trimmed, &msg); err != nil {
+		return
+	}
+	if len(msg.ID) == 0 || string(msg.ID) == "null" || msg.Method != "" {
+		return
+	}
+	id, ok := parseRPCID(msg.ID)
+	if !ok {
+		return
+	}
+	s.mu.Lock()
+	ch, exists := s.pending[id]
+	if exists {
+		delete(s.pending, id)
+	}
+	s.mu.Unlock()
+	if !exists {
+		return
+	}
+	reply := rpcReply{result: msg.Result}
+	if msg.Error != nil {
+		reply.err = msg.Error
+	}
+	select {
+	case ch <- reply:
+	default:
+	}
+}
+
+func parseRPCID(raw json.RawMessage) (int64, bool) {
+	text := strings.TrimSpace(string(raw))
+	if text == "" {
+		return 0, false
+	}
+	if strings.HasPrefix(text, "\"") {
+		var str string
+		if err := json.Unmarshal(raw, &str); err != nil {
+			return 0, false
+		}
+		text = str
+	}
+	id, err := strconv.ParseInt(text, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return id, true
+}
+
+func (s *serverSession) failPending(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pendingFailLocked(err)
+}
+
+// failPendingForGeneration fails pending RPCs only when gen still identifies
+// the active transport. A stale process-exit notification must never fail
+// requests belonging to a freshly reconnected session.
+func (s *serverSession) failPendingForGeneration(gen int64, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if gen != 0 && s.generation != gen {
+		return
+	}
+	s.pendingFailLocked(err)
+}
+
+// invalidate marks the session dead and tears down its transport if the
+// generation still matches. It never affects a freshly reconnected session.
+func (s *serverSession) invalidate(gen int64, err error) {
+	s.mu.Lock()
+	if s.closing {
+		s.mu.Unlock()
+		return
+	}
+	if gen != 0 && s.generation != gen {
+		s.mu.Unlock()
+		return
+	}
+	s.ready = false
+	s.generation++
+	stdin := s.stdin
+	cmd := s.cmd
+	procDone := s.procDone
+	s.stdin = nil
+	s.cmd = nil
+	s.procDone = nil
+	s.readDone = nil
+	s.pendingFailLocked(err)
+	s.mu.Unlock()
+
+	if stdin != nil {
+		_ = stdin.Close()
+	}
+	if cmd != nil {
+		killMCPProcess(cmd)
+	}
+	_ = procDone
+	_ = err
+}
+
+// killMCPProcess terminates the stdio server and any children it spawned in
+// its process group, falling back to killing just the direct process.
+func killMCPProcess(cmd *exec.Cmd) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	pid := cmd.Process.Pid
+	if pid > 0 {
+		if err := syscall.Kill(-pid, syscall.SIGKILL); err == nil {
+			return
+		}
+	}
+	_ = cmd.Process.Kill()
+}
+
+func (s *serverSession) pendingFailLocked(err error) {
+	if err == nil {
+		err = &transportError{err: fmt.Errorf("mcp session reset")}
+	}
+	for id, ch := range s.pending {
+		select {
+		case ch <- rpcReply{err: err}:
+		default:
+		}
+		delete(s.pending, id)
+	}
+}
+
+// teardown releases transport resources without permanently closing the
+// session, allowing a subsequent call to reconnect/reinitialize.
+func (s *serverSession) teardown(err error) {
+	s.mu.Lock()
+	s.generation++
+	stdin := s.stdin
+	cmd := s.cmd
+	procDone := s.procDone
+	s.stdin = nil
+	s.cmd = nil
+	s.procDone = nil
+	s.readDone = nil
+	s.ready = false
+	s.httpSessionID = ""
+	s.pendingFailLocked(err)
+	s.mu.Unlock()
+
+	if stdin != nil {
+		_ = stdin.Close()
+	}
+	if cmd != nil {
+		killMCPProcess(cmd)
+	}
+	if procDone != nil {
+		select {
+		case <-procDone:
+		case <-time.After(2 * time.Second):
+		}
+	}
 }
 
 func (s *serverSession) listTools(ctx context.Context) ([]ToolSummary, error) {
@@ -306,43 +720,85 @@ func (s *serverSession) listTools(ctx context.Context) ([]ToolSummary, error) {
 	}
 	s.toolsMu.Unlock()
 
-	rawResult, err := s.rpcCall(ctx, "tools/list", map[string]any{})
-	if err != nil {
-		return nil, err
-	}
-
-	var payload struct {
-		Tools []struct {
-			Name        string          `json:"name"`
-			Description string          `json:"description"`
-			InputSchema json.RawMessage `json:"inputSchema"`
-		} `json:"tools"`
-	}
-	if err := json.Unmarshal(rawResult, &payload); err != nil {
-		return nil, fmt.Errorf("decode tools/list result: %w", err)
-	}
-
 	maxDesc := s.cfg.effectiveMaxDesc()
-	summaries := make([]ToolSummary, 0, len(payload.Tools))
-	for _, t := range payload.Tools {
-		tName := strings.TrimSpace(t.Name)
-		if tName == "" {
-			continue
+	seenNames := make(map[string]bool)
+	var summaries []ToolSummary
+	cursor := ""
+	seenCursors := make(map[string]bool)
+
+	for page := 0; page < maxMCPPaginationPages; page++ {
+		params := map[string]any{}
+		if cursor != "" {
+			params["cursor"] = cursor
 		}
-		summaries = append(summaries, ToolSummary{
-			Server:         s.cfg.Name,
-			Name:           tName,
-			QualifiedName:  QualifyToolName(s.cfg.Name, tName),
-			Description:    truncateDescription(t.Description, maxDesc),
-			StrippedSchema: StripSchema(t.InputSchema),
-		})
+		rawResult, err := s.rpcCall(ctx, "tools/list", params, true)
+		if err != nil {
+			return nil, err
+		}
+		var payload struct {
+			Tools []struct {
+				Name        string          `json:"name"`
+				Description string          `json:"description"`
+				InputSchema json.RawMessage `json:"inputSchema"`
+			} `json:"tools"`
+			NextCursor string `json:"nextCursor"`
+		}
+		if err := json.Unmarshal(rawResult, &payload); err != nil {
+			return nil, fmt.Errorf("decode tools/list result: %w", err)
+		}
+		for _, t := range payload.Tools {
+			tName := strings.TrimSpace(t.Name)
+			if tName == "" {
+				continue
+			}
+			qualified := QualifyToolName(s.cfg.Name, tName)
+			if seenNames[qualified] {
+				continue
+			}
+			seenNames[qualified] = true
+			schema := normalizeToolSchema(t.InputSchema)
+			summaries = append(summaries, ToolSummary{
+				Server:         s.cfg.Name,
+				Name:           tName,
+				QualifiedName:  qualified,
+				Description:    truncateDescription(t.Description, maxDesc),
+				StrippedSchema: StripSchema(schema),
+			})
+		}
+		next := strings.TrimSpace(payload.NextCursor)
+		if next == "" || next == cursor || seenCursors[next] {
+			break
+		}
+		seenCursors[next] = true
+		cursor = next
 	}
 
+	if summaries == nil {
+		summaries = []ToolSummary{}
+	}
 	s.toolsMu.Lock()
 	s.cachedTools = append([]ToolSummary(nil), summaries...)
 	s.toolsMu.Unlock()
-
 	return summaries, nil
+}
+
+func normalizeToolSchema(raw json.RawMessage) json.RawMessage {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return json.RawMessage(`{"type":"object","properties":{}}`)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(trimmed, &obj); err != nil || obj == nil {
+		return json.RawMessage(`{"type":"object","properties":{}}`)
+	}
+	if _, hasType := obj["type"]; !hasType {
+		obj["type"] = "object"
+	}
+	normalized, err := json.Marshal(obj)
+	if err != nil {
+		return json.RawMessage(`{"type":"object","properties":{}}`)
+	}
+	return normalized
 }
 
 func (s *serverSession) callTool(ctx context.Context, toolName string, arguments json.RawMessage) (CallResult, error) {
@@ -356,7 +812,7 @@ func (s *serverSession) callTool(ctx context.Context, toolName string, arguments
 	rawResult, err := s.rpcCall(ctx, "tools/call", map[string]any{
 		"name":      toolName,
 		"arguments": argsAny,
-	})
+	}, false)
 	if err != nil {
 		return CallResult{}, err
 	}
@@ -371,10 +827,7 @@ func (s *serverSession) callTool(ctx context.Context, toolName string, arguments
 		} `json:"content"`
 	}
 	if err := json.Unmarshal(rawResult, &parsed); err != nil {
-		// Fallback to raw JSON string if server returns non-array content.
-		return CallResult{
-			Content: string(rawResult),
-		}, nil
+		return CallResult{Content: string(rawResult)}, nil
 	}
 
 	var parts []string
@@ -392,10 +845,7 @@ func (s *serverSession) callTool(ctx context.Context, toolName string, arguments
 	if text == "" {
 		text = "(empty MCP response)"
 	}
-	return CallResult{
-		Content: text,
-		IsError: parsed.IsError,
-	}, nil
+	return CallResult{Content: text, IsError: parsed.IsError}, nil
 }
 
 type rpcError struct {
@@ -407,10 +857,41 @@ func (e *rpcError) Error() string {
 	return fmt.Sprintf("JSON-RPC error %d: %s", e.Code, e.Message)
 }
 
-func (s *serverSession) rpcCall(ctx context.Context, method string, params any) (json.RawMessage, error) {
-	callCtx, cancel := context.WithTimeout(ctx, s.cfg.effectiveTimeout())
-	defer cancel()
+func (s *serverSession) rpcCall(ctx context.Context, method string, params any, idempotent bool) (json.RawMessage, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	attempts := 1
+	if idempotent {
+		attempts = 2
+	}
+	var lastErr error
+	for attempt := 0; attempt < attempts; attempt++ {
+		if err := s.ensureInitialized(ctx); err != nil {
+			return nil, err
+		}
+		s.mu.Lock()
+		gen := s.generation
+		s.mu.Unlock()
+		callCtx, cancel := context.WithTimeout(ctx, s.cfg.effectiveTimeout())
+		result, err := s.rpcRaw(callCtx, method, params)
+		cancel()
+		if err == nil {
+			return result, nil
+		}
+		lastErr = err
+		if !isTransportError(err) {
+			return nil, err
+		}
+		s.invalidate(gen, err)
+		if !idempotent || attempt+1 >= attempts || ctx.Err() != nil {
+			return nil, err
+		}
+	}
+	return nil, lastErr
+}
 
+func (s *serverSession) rpcRaw(ctx context.Context, method string, params any) (json.RawMessage, error) {
 	id := s.nextID.Add(1)
 	reqObj := map[string]any{
 		"jsonrpc": "2.0",
@@ -421,9 +902,9 @@ func (s *serverSession) rpcCall(ctx context.Context, method string, params any) 
 
 	switch s.cfg.Transport {
 	case TransportStdio:
-		return s.rpcStdio(callCtx, id, reqObj)
+		return s.rpcStdio(ctx, id, reqObj)
 	case TransportHTTP:
-		return s.rpcHTTP(callCtx, reqObj)
+		return s.rpcHTTP(ctx, reqObj)
 	default:
 		return nil, fmt.Errorf("unsupported transport %q", s.cfg.Transport)
 	}
@@ -435,25 +916,32 @@ func (s *serverSession) rpcNotify(ctx context.Context, method string, params any
 		"method":  method,
 		"params":  params,
 	}
-	switch s.cfg.Transport {
-	case TransportStdio:
-		s.ioMu.Lock()
-		defer s.ioMu.Unlock()
-		if s.stdin == nil {
-			return nil
-		}
+	if s.cfg.Transport == TransportStdio {
 		line, err := json.Marshal(reqObj)
 		if err != nil {
 			return err
 		}
-		_, err = s.stdin.Write(append(line, '\n'))
-		return err
-	case TransportHTTP:
-		_, _ = s.rpcHTTP(ctx, reqObj)
-		return nil
-	default:
+		s.mu.Lock()
+		stdin := s.stdin
+		s.mu.Unlock()
+		if stdin == nil {
+			return &transportError{err: fmt.Errorf("stdio session not open")}
+		}
+		s.writeMu.Lock()
+		_, err = stdin.Write(append(line, '\n'))
+		s.writeMu.Unlock()
+		if err != nil {
+			return &transportError{err: fmt.Errorf("write stdio notification: %w", err)}
+		}
 		return nil
 	}
+	if s.cfg.Transport == TransportHTTP {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		_, _ = s.rpcHTTP(ctx, reqObj)
+	}
+	return nil
 }
 
 func (s *serverSession) rpcStdio(ctx context.Context, expectedID int64, reqObj map[string]any) (json.RawMessage, error) {
@@ -462,66 +950,43 @@ func (s *serverSession) rpcStdio(ctx context.Context, expectedID int64, reqObj m
 		return nil, err
 	}
 
-	s.ioMu.Lock()
-	defer s.ioMu.Unlock()
-
-	if s.stdin == nil || s.stdoutLine == nil {
-		return nil, fmt.Errorf("stdio session not open")
+	s.mu.Lock()
+	stdin := s.stdin
+	if stdin == nil {
+		s.mu.Unlock()
+		return nil, &transportError{err: fmt.Errorf("stdio session not open")}
 	}
-	if _, err := s.stdin.Write(append(line, '\n')); err != nil {
-		return nil, fmt.Errorf("write stdio request: %w", err)
+	ch := make(chan rpcReply, 1)
+	s.pending[expectedID] = ch
+	gen := s.generation
+	s.mu.Unlock()
+
+	removePending := func() {
+		s.mu.Lock()
+		if cur, ok := s.pending[expectedID]; ok && cur == ch {
+			delete(s.pending, expectedID)
+		}
+		s.mu.Unlock()
 	}
 
-	type readOutcome struct {
-		line string
-		err  error
+	s.writeMu.Lock()
+	_, writeErr := stdin.Write(append(line, '\n'))
+	s.writeMu.Unlock()
+	if writeErr != nil {
+		removePending()
+		return nil, &transportError{err: fmt.Errorf("write stdio request: %w", writeErr)}
 	}
+	_ = gen
 
-	for {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
+	select {
+	case <-ctx.Done():
+		removePending()
+		return nil, ctx.Err()
+	case reply := <-ch:
+		if reply.err != nil {
+			return nil, reply.err
 		}
-		ch := make(chan readOutcome, 1)
-		go func() {
-			rawLine, readErr := s.stdoutLine.ReadString('\n')
-			ch <- readOutcome{line: rawLine, err: readErr}
-		}()
-
-		var outcome readOutcome
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case outcome = <-ch:
-		}
-
-		if outcome.err != nil {
-			return nil, fmt.Errorf("read stdio response: %w", outcome.err)
-		}
-		trimmed := strings.TrimSpace(outcome.line)
-		if trimmed == "" {
-			continue
-		}
-
-		var msg struct {
-			ID     *int64          `json:"id"`
-			Result json.RawMessage `json:"result"`
-			Error  *rpcError       `json:"error"`
-		}
-		if err := json.Unmarshal([]byte(trimmed), &msg); err != nil {
-			// Skip non-JSON diagnostic lines if any.
-			continue
-		}
-		// Skip server-initiated notifications (no id).
-		if msg.ID == nil {
-			continue
-		}
-		if *msg.ID != expectedID {
-			continue
-		}
-		if msg.Error != nil {
-			return nil, msg.Error
-		}
-		return msg.Result, nil
+		return reply.result, nil
 	}
 }
 
@@ -536,36 +1001,48 @@ func (s *serverSession) rpcHTTP(ctx context.Context, reqObj map[string]any) (jso
 		return nil, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Accept", "application/json")
+	httpReq.Header.Set("Accept", "application/json, text/event-stream")
 	for k, v := range s.cfg.Headers {
 		httpReq.Header.Set(k, v)
 	}
-
-	s.ioMu.Lock()
-	sid := s.sessionID
-	s.ioMu.Unlock()
+	s.mu.Lock()
+	sid := s.httpSessionID
+	gen := s.generation
+	s.mu.Unlock()
 	if sid != "" {
 		httpReq.Header.Set("Mcp-Session-Id", sid)
 	}
 
 	resp, err := s.httpClient.Do(httpReq)
 	if err != nil {
-		return nil, err
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, &transportError{err: err}
 	}
 	defer resp.Body.Close()
 
 	if newSID := strings.TrimSpace(resp.Header.Get("Mcp-Session-Id")); newSID != "" {
-		s.ioMu.Lock()
-		s.sessionID = newSID
-		s.ioMu.Unlock()
+		s.mu.Lock()
+		if s.generation == gen {
+			s.httpSessionID = newSID
+		}
+		s.mu.Unlock()
 	}
 
-	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxMCPResponseBytes))
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxMCPResponseBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("read http response: %w", err)
+		return nil, &transportError{err: fmt.Errorf("read http response: %w", err)}
+	}
+	if len(respBytes) > maxMCPResponseBytes {
+		return nil, fmt.Errorf("mcp HTTP response exceeds %d bytes", maxMCPResponseBytes)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("mcp HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBytes)))
+		msg := fmt.Errorf("mcp HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBytes)))
+		if resp.StatusCode == http.StatusNotFound && sid != "" || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+			return nil, &transportError{err: msg}
+		}
+		return nil, msg
 	}
 
 	payload := extractJSONPayload(respBytes)
@@ -584,6 +1061,43 @@ func (s *serverSession) rpcHTTP(ctx context.Context, reqObj map[string]any) (jso
 		return nil, rpcResp.Error
 	}
 	return rpcResp.Result, nil
+}
+
+func (s *serverSession) close() error {
+	s.mu.Lock()
+	if s.closing {
+		s.mu.Unlock()
+		return nil
+	}
+	s.closing = true
+	s.ready = false
+	s.generation++
+	stdin := s.stdin
+	cmd := s.cmd
+	procDone := s.procDone
+	s.stdin = nil
+	s.cmd = nil
+	s.procDone = nil
+	s.readDone = nil
+	s.pendingFailLocked(fmt.Errorf("mcp session closed"))
+	s.mu.Unlock()
+
+	var firstErr error
+	if stdin != nil {
+		if err := stdin.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Kill()
+		if procDone != nil {
+			select {
+			case <-procDone:
+			case <-time.After(2 * time.Second):
+			}
+		}
+	}
+	return firstErr
 }
 
 // extractJSONPayload handles both plain JSON and SSE "data: {...}" responses
@@ -606,27 +1120,6 @@ func extractJSONPayload(raw []byte) []byte {
 		}
 	}
 	return trimmed
-}
-
-func (s *serverSession) close() error {
-	s.ioMu.Lock()
-	defer s.ioMu.Unlock()
-
-	var firstErr error
-	if s.stdin != nil {
-		if err := s.stdin.Close(); err != nil && firstErr == nil {
-			firstErr = err
-		}
-		s.stdin = nil
-	}
-	if s.cmd != nil && s.cmd.Process != nil {
-		_ = s.cmd.Process.Kill()
-		if err := s.cmd.Wait(); err != nil && firstErr == nil {
-			firstErr = err
-		}
-		s.cmd = nil
-	}
-	return firstErr
 }
 
 // StripSchema removes verbose documentation/metadata keys from a JSON Schema
@@ -652,25 +1145,25 @@ func StripSchema(raw json.RawMessage) json.RawMessage {
 }
 
 var droppedSchemaKeys = map[string]bool{
-	"description":  true,
-	"title":        true,
-	"examples":     true,
-	"default":      true,
-	"$schema":      true,
-	"$id":          true,
-	"$comment":     true,
-	"deprecated":   true,
-	"readOnly":     true,
-	"writeOnly":    true,
-	"minLength":    true,
-	"maxLength":    true,
-	"pattern":      true,
-	"format":       true,
-	"minimum":      true,
-	"maximum":      true,
-	"minItems":     true,
-	"maxItems":     true,
-	"uniqueItems":  true,
+	"description":          true,
+	"title":                true,
+	"examples":             true,
+	"default":              true,
+	"$schema":              true,
+	"$id":                  true,
+	"$comment":             true,
+	"deprecated":           true,
+	"readOnly":             true,
+	"writeOnly":            true,
+	"minLength":            true,
+	"maxLength":            true,
+	"pattern":              true,
+	"format":               true,
+	"minimum":              true,
+	"maximum":              true,
+	"minItems":             true,
+	"maxItems":             true,
+	"uniqueItems":          true,
 	"additionalProperties": true,
 }
 

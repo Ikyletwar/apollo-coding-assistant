@@ -16,6 +16,7 @@ const (
 	defaultReadLimit = 500
 	maxReadLines     = 500
 	maxLineChars     = 2000
+	maxReadFileBytes = 8 * 1024 * 1024
 )
 
 // ReadFileTool reads file contents with line numbers, smart truncation,
@@ -78,6 +79,9 @@ func (t *ReadFileTool) Execute(ctx context.Context, sess *SessionContext, args j
 	}
 	if info.IsDir() {
 		return ExecResult{IsError: true, Output: fmt.Sprintf("%s is a directory, not a file", relSlash)}, nil
+	}
+	if info.Size() > maxReadFileBytes {
+		return ExecResult{IsError: true, Output: fmt.Sprintf("refusing to read %s: file size %d exceeds read limit %d bytes; use grep or a shell range command", relSlash, info.Size(), maxReadFileBytes)}, nil
 	}
 
 	data, err := os.ReadFile(canonical)

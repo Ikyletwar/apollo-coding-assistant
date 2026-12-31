@@ -132,6 +132,12 @@ func (b *Boundary) AuthorizeRead(ctx context.Context, sess *SessionContext, cano
 // AuthorizeWrite checks whether mutating canonicalPath (edit_file or write_file)
 // is permitted under the active mode and obtains confirmation when required.
 func (b *Boundary) AuthorizeWrite(ctx context.Context, sess *SessionContext, toolName, canonicalPath, relSlash string, inside bool) error {
+	return b.AuthorizeWritePreview(ctx, sess, toolName, canonicalPath, relSlash, inside, "", "")
+}
+
+// AuthorizeWritePreview is AuthorizeWrite with optional human-review preview
+// and unified diff details attached to the approval request.
+func (b *Boundary) AuthorizeWritePreview(ctx context.Context, sess *SessionContext, toolName, canonicalPath, relSlash string, inside bool, preview, diff string) error {
 	mode := sess.getMode()
 	switch mode {
 	case ModePlan:
@@ -147,15 +153,18 @@ func (b *Boundary) AuthorizeWrite(ctx context.Context, sess *SessionContext, too
 	case ModeYOLO:
 		if !inside {
 			return requestApproval(ctx, sess, ApprovalRequest{
-				Mode:     mode,
-				ToolName: toolName,
-				Path:     canonicalPath,
-				Summary:  fmt.Sprintf("Modify file outside project root in YOLO mode: %s", canonicalPath),
+				Mode:        mode,
+				ToolName:    toolName,
+				Path:        canonicalPath,
+				Summary:     fmt.Sprintf("Modify file outside project root in YOLO mode: %s", canonicalPath),
+				Preview:     preview,
+				Diff:        diff,
+				Destructive: true,
 			})
 		}
 		return nil
 
-	default: // ModeNormal
+	case ModeNormal:
 		outsideNote := ""
 		if !inside {
 			outsideNote = " [OUTSIDE PROJECT ROOT]"
@@ -165,7 +174,11 @@ func (b *Boundary) AuthorizeWrite(ctx context.Context, sess *SessionContext, too
 			ToolName: toolName,
 			Path:     canonicalPath,
 			Summary:  fmt.Sprintf("Execute %s on %s%s", toolName, canonicalPath, outsideNote),
+			Preview:  preview,
+			Diff:     diff,
 		})
+	default:
+		return fmt.Errorf("%s blocked in unknown permission mode %q (target: %s)", toolName, mode, canonicalPath)
 	}
 }
 
@@ -183,8 +196,12 @@ func requestApproval(ctx context.Context, sess *SessionContext, req ApprovalRequ
 	return nil
 }
 
+const maxSnapshotBytes = 16 * 1024 * 1024
+
 // RecordSnapshot captures the pre-modification state of canonicalPath for the
-// current session turn so /undo can restore it atomically.
+// current session turn so /undo can restore it atomically. Files larger than
+// maxSnapshotBytes are refused rather than consuming unbounded memory/SQLite
+// storage without a reliable undo copy.
 func (b *Boundary) RecordSnapshot(sess *SessionContext, canonicalPath string) error {
 	if sess == nil || sess.Snapshots == nil || sess.SessionID == "" {
 		return nil
@@ -212,6 +229,9 @@ func (b *Boundary) RecordSnapshot(sess *SessionContext, canonicalPath string) er
 	}
 	if info.IsDir() {
 		return fmt.Errorf("cannot snapshot directory %q", canonicalPath)
+	}
+	if info.Size() > maxSnapshotBytes {
+		return fmt.Errorf("refusing to modify %q: file size %d exceeds undo snapshot limit %d bytes", canonicalPath, info.Size(), maxSnapshotBytes)
 	}
 
 	data, err := os.ReadFile(canonicalPath)
@@ -263,4 +283,18 @@ func AtomicWriteFile(canonicalPath string, data []byte, perm os.FileMode) error 
 		return fmt.Errorf("rename temp file into place: %w", err)
 	}
 	return nil
+}
+
+// boundApprovalPreview limits human-review preview/diff payloads so an
+// approval prompt cannot be flooded by a multi-megabyte change.
+func boundApprovalPreview(s string) string {
+	const maxApprovalPreviewBytes = 12000
+	if len(s) <= maxApprovalPreviewBytes {
+		return s
+	}
+	cut := s[:maxApprovalPreviewBytes]
+	for len(cut) > 0 && cut[len(cut)-1]&0xC0 == 0x80 {
+		cut = cut[:len(cut)-1]
+	}
+	return cut + "\n... [preview truncated]"
 }

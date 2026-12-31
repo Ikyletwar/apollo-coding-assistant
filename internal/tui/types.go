@@ -16,9 +16,10 @@ import (
 
 // ModelOption describes an entry available in the Ctrl+P / /model picker.
 type ModelOption struct {
-	Provider string
-	Model    string
-	Label    string
+	Provider      string
+	Model         string
+	Label         string
+	ContextWindow int
 }
 
 // SlashCommandMeta describes a slash command shown in / autocomplete.
@@ -30,25 +31,27 @@ type SlashCommandMeta struct {
 
 // Options configures the Bubble Tea TUI model for a session.
 type Options struct {
-	Agent            *agent.Agent
-	Queue            *agent.PromptQueue
-	Store            *db.Store
-	Config           config.Config
-	MCPClient        mcp.Client
-	ProjectRoot      string
-	GlobalConfigDir  string
-	SessionID        string
-	SessionTitle     string
-	ActiveProvider   string
-	ActiveModel      string
-	Models           []ModelOption
-	PermissionMode   tools.PermissionMode
-	ThinkingLevel    provider.ThinkingLevel
-	MaxContextTokens int
-	UsedContext      int
-	InitialPins      []string
-	Commands         []SlashCommandMeta
-	Now              func() time.Time
+	Agent                *agent.Agent
+	Queue                *agent.PromptQueue
+	Store                *db.Store
+	Config               config.Config
+	MCPClient            mcp.Client
+	ProjectRoot          string
+	GlobalConfigDir      string
+	SessionID            string
+	SessionTitle         string
+	ActiveProvider       string
+	ActiveModel          string
+	Models               []ModelOption
+	RefreshModels        func(ctx context.Context, activeProvider, activeModel string) ([]ModelOption, map[string]int, error)
+	ModelRefreshInterval time.Duration
+	PermissionMode       tools.PermissionMode
+	ThinkingLevel        provider.ThinkingLevel
+	MaxContextTokens     int
+	UsedContext          int
+	InitialPins          []string
+	Commands             []SlashCommandMeta
+	Now                  func() time.Time
 }
 
 // usageTotals tracks token counters for a model within the current session.
@@ -107,12 +110,14 @@ type ChatBlock struct {
 type PickerKind string
 
 const (
-	PickerNone     PickerKind = ""
-	PickerMode     PickerKind = "mode"
-	PickerModel    PickerKind = "model"
-	PickerThinking PickerKind = "thinking"
-	PickerSessions PickerKind = "sessions"
-	PickerApproval PickerKind = "approval"
+	PickerNone             PickerKind = ""
+	PickerMode             PickerKind = "mode"
+	PickerModel            PickerKind = "model"
+	PickerThinking         PickerKind = "thinking"
+	PickerSessions         PickerKind = "sessions"
+	PickerSessionDelete    PickerKind = "session_delete"
+	PickerSessionDeleteAll PickerKind = "session_delete_all"
+	PickerApproval         PickerKind = "approval"
 )
 
 // PickerItem represents a selectable option inside a modal picker.
@@ -196,3 +201,15 @@ type SessionSwitchedMsg struct {
 	Title     string
 	ClearLog  bool
 }
+
+// ModelsRefreshedMsg carries an updated model catalog discovered from provider
+// endpoints (or the local cache) into the TUI event loop.
+type ModelsRefreshedMsg struct {
+	Models         []ModelOption
+	ContextWindows map[string]int
+	Err            error
+	Manual         bool
+}
+
+// modelsRefreshTickMsg triggers a periodic background provider model refresh.
+type modelsRefreshTickMsg struct{}

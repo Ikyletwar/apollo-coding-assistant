@@ -399,3 +399,137 @@ func TestBashFourModeGuardrails(t *testing.T) {
 		t.Fatalf("expected admin mode to allow outside workdir, got %s", res.Output)
 	}
 }
+
+func TestApprovalPreviewDiffDefaultDenyAndBounds(t *testing.T) {
+	root, boundary, locks, store, _ := setupWorkspace(t)
+	writeTool := NewWriteFileTool(boundary, locks)
+	editTool := NewEditFileTool(boundary, locks)
+
+	var captured ApprovalRequest
+	approve := func(_ context.Context, req ApprovalRequest) (bool, error) {
+		captured = req
+		return true, nil
+	}
+	approveSess := NewSessionContext("s1", 2, ModeNormal, approve, store)
+
+	args, _ := json.Marshal(map[string]string{"path": "notes.txt", "content": "line one\nline two\n"})
+	res, err := writeTool.Execute(context.Background(), approveSess, args)
+	if err != nil || res.IsError {
+		t.Fatalf("approved write failed: err=%v res=%+v", err, res)
+	}
+	if !res.Mutated || res.MutatedPath == "" {
+		t.Fatalf("write result not marked mutated: %+v", res)
+	}
+	if !strings.Contains(captured.Preview, "Write notes.txt") || !strings.Contains(captured.Diff, "--- a/notes.txt") || !strings.Contains(captured.Diff, "+line one") {
+		t.Fatalf("approval preview/diff missing: preview=%q diff=%q", captured.Preview, captured.Diff)
+	}
+	if !strings.Contains(res.Diff, "+line one") {
+		t.Fatalf("tool result diff missing: %q", res.Diff)
+	}
+
+	// User denial must prevent mutation and preserve original content.
+	denySess := NewSessionContext("s1", 3, ModeNormal, func(_ context.Context, req ApprovalRequest) (bool, error) {
+		captured = req
+		return false, nil
+	}, store)
+	denyArgs, _ := json.Marshal(map[string]string{"path": "notes.txt", "content": "blocked\n"})
+	denyRes, err := writeTool.Execute(context.Background(), denySess, denyArgs)
+	if err != nil || !denyRes.IsError || !strings.Contains(denyRes.Output, "denied") {
+		t.Fatalf("expected denial error, err=%v res=%+v", err, denyRes)
+	}
+	if !strings.Contains(captured.Diff, "-line one") || !strings.Contains(captured.Diff, "+blocked") {
+		t.Fatalf("denied write lacked preview diff: %q", captured.Diff)
+	}
+	got, _ := os.ReadFile(filepath.Join(root, "notes.txt"))
+	if string(got) != "line one\nline two\n" {
+		t.Fatalf("denied write modified file: %q", got)
+	}
+
+	// No approval handler must deny rather than silently allowing or hanging.
+	noHandler := NewSessionContext("s1", 4, ModeNormal, nil, store)
+	noHandlerArgs, _ := json.Marshal(map[string]string{"path": "never.txt", "content": "x"})
+	noHandlerRes, err := writeTool.Execute(context.Background(), noHandler, noHandlerArgs)
+	if err != nil || !noHandlerRes.IsError || !strings.Contains(noHandlerRes.Output, "no approval handler") {
+		t.Fatalf("expected default deny without handler, err=%v res=%+v", err, noHandlerRes)
+	}
+	if _, statErr := os.Stat(filepath.Join(root, "never.txt")); !os.IsNotExist(statErr) {
+		t.Fatalf("default-denied write created file: %v", statErr)
+	}
+
+	// Edit approval must include a bounded unified diff and mark mutation.
+	editArgs, _ := json.Marshal(map[string]string{"path": "notes.txt", "old_string": "line two", "new_string": "line TWO"})
+	editRes, err := editTool.Execute(context.Background(), approveSess, editArgs)
+	if err != nil || editRes.IsError || !editRes.Mutated {
+		t.Fatalf("approved edit failed: err=%v res=%+v", err, editRes)
+	}
+	if !strings.Contains(captured.Diff, "-line two") || !strings.Contains(captured.Diff, "+line TWO") {
+		t.Fatalf("edit approval diff missing: %q", captured.Diff)
+	}
+
+	// Huge diffs are truncated for human review.
+	huge := strings.Repeat("0123456789abcdef\n", 4000)
+	hugeArgs, _ := json.Marshal(map[string]string{"path": "huge.txt", "content": huge})
+	hugeRes, err := writeTool.Execute(context.Background(), approveSess, hugeArgs)
+	if err != nil || hugeRes.IsError {
+		t.Fatalf("huge approved write failed: err=%v res=%+v", err, hugeRes)
+	}
+	if len(captured.Diff) > 12500 || !strings.Contains(captured.Diff, "preview truncated") {
+		t.Fatalf("approval diff not bounded: len=%d", len(captured.Diff))
+	}
+}
+
+func TestReadFileAndSnapshotSizeLimits(t *testing.T) {
+	root, boundary, locks, store, _ := setupWorkspace(t)
+	readTool := NewReadFileTool(boundary, locks)
+	writeTool := NewWriteFileTool(boundary, locks)
+	sess := NewSessionContext("s1", 1, ModeYOLO, nil, store)
+
+	hugeRead := filepath.Join(root, "huge-read.bin")
+	f, err := os.Create(hugeRead)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(maxReadFileBytes + 1); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	readRes, err := readTool.Execute(context.Background(), sess, []byte(`{"path":"huge-read.bin"}`))
+	if err != nil || !readRes.IsError || !strings.Contains(readRes.Output, "exceeds read limit") {
+		t.Fatalf("expected bounded read refusal, err=%v res=%+v", err, readRes)
+	}
+
+	// Oversized existing files cannot be overwritten without a bounded undo snapshot.
+	bigTarget := filepath.Join(root, "big-target.bin")
+	bf, err := os.Create(bigTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bf.Truncate(maxSnapshotBytes + 1); err != nil {
+		t.Fatal(err)
+	}
+	_ = bf.Close()
+	writeArgs, _ := json.Marshal(map[string]string{"path": "big-target.bin", "content": "small"})
+	writeRes, err := writeTool.Execute(context.Background(), sess, writeArgs)
+	if err != nil || !writeRes.IsError || !strings.Contains(writeRes.Output, "exceeds undo snapshot limit") {
+		t.Fatalf("expected snapshot limit refusal, err=%v res=%+v", err, writeRes)
+	}
+	info, err := os.Stat(bigTarget)
+	if err != nil || info.Size() != maxSnapshotBytes+1 {
+		t.Fatalf("oversized target was modified: info=%v err=%v", info, err)
+	}
+}
+
+func TestBashMutationClassification(t *testing.T) {
+	_, boundary, _, _, _ := setupWorkspace(t)
+	bash := NewBashTool(boundary)
+	sess := NewSessionContext("s1", 1, ModeYOLO, nil, nil)
+
+	readOnly, err := bash.Execute(context.Background(), sess, json.RawMessage(`{"command":"pwd"}`))
+	if err != nil || readOnly.IsError || readOnly.Mutated {
+		t.Fatalf("read-only command misclassified: err=%v res=%+v", err, readOnly)
+	}
+	mutating, err := bash.Execute(context.Background(), sess, json.RawMessage(`{"command":"touch created-by-bash.txt"}`))
+	if err != nil || mutating.IsError || !mutating.Mutated {
+		t.Fatalf("mutating command not classified as mutated: err=%v res=%+v", err, mutating)
+	}
+}

@@ -70,6 +70,10 @@ func handleSlashCommand(ctx context.Context, raw string, m *Model) (SlashActionO
 		return cmdInit(ctx, m)
 	case "/skills":
 		return cmdSkills(m, rest)
+	case "/reload", "/instructions":
+		return cmdReload(m), nil
+	case "/verify":
+		return cmdVerify(ctx, m, rest)
 	case "/mcp":
 		return cmdMCP(ctx, m, rest)
 	case "/setup":
@@ -170,6 +174,13 @@ func modelPickerItems(m *Model) []PickerItem {
 		if opt.Model != "" && lbl != opt.Model {
 			detail = opt.Provider + " • " + opt.Model
 		}
+		ctx := opt.ContextWindow
+		if ctx <= 0 && m != nil {
+			ctx = m.opts.Config.EffectiveContextWindow(opt.Model, 0)
+		}
+		if ctx > 0 && strings.TrimSpace(detail) != "" {
+			detail += " • " + FormatTokenCount(ctx) + " ctx"
+		}
 		items = append(items, PickerItem{
 			ID:       fmt.Sprintf("m-%d", i),
 			Label:    lbl,
@@ -190,9 +201,20 @@ func modelPickerItems(m *Model) []PickerItem {
 	return items
 }
 
+func isModelRefreshArg(arg string) bool {
+	switch strings.ToLower(strings.TrimSpace(arg)) {
+	case "refresh", "sync", "update", "reload":
+		return true
+	}
+	return false
+}
+
 func cmdModel(m *Model, rest string) (SlashActionOutcome, error) {
 	if strings.TrimSpace(rest) == "" {
 		return SlashActionOutcome{Handled: true, OpenPicker: PickerModel, PickerItems: modelPickerItems(m)}, nil
+	}
+	if isModelRefreshArg(rest) {
+		return SlashActionOutcome{Handled: true, RefreshModels: true}, nil
 	}
 	query := strings.TrimSpace(rest)
 	chosenProvider, chosenModel := "", ""
@@ -540,12 +562,33 @@ func cmdUndo(m *Model, rest string) (SlashActionOutcome, error) {
 }
 
 func restoreTurnSnapshots(root string, snaps []db.Snapshot) ([]string, error) {
-	restored := make([]string, 0, len(snaps))
-	for _, snap := range snaps {
+	// Resolve and validate every target before mutating any file so an unsafe
+	// path in a later snapshot cannot leave earlier files half-restored.
+	targets := make([]string, len(snaps))
+	for i, snap := range snaps {
 		target, err := snapshotTargetPath(root, snap.Path)
 		if err != nil {
-			return restored, err
+			return nil, err
 		}
+		if strings.TrimSpace(root) != "" {
+			rootAbs, absErr := filepath.Abs(root)
+			targetAbs, tErr := filepath.Abs(target)
+			if absErr == nil && tErr == nil {
+				rel, relErr := filepath.Rel(rootAbs, targetAbs)
+				if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+					// Absolute snapshots outside the project root are only allowed
+					// when they were explicitly captured as absolute paths.
+					if !filepath.IsAbs(strings.TrimSpace(snap.Path)) {
+						return nil, fmt.Errorf("snapshot path escapes project root: %q", snap.Path)
+					}
+				}
+			}
+		}
+		targets[i] = target
+	}
+	restored := make([]string, 0, len(snaps))
+	for i, snap := range snaps {
+		target := targets[i]
 		if snap.Exists {
 			mode := os.FileMode(snap.Mode)
 			if mode == 0 {
@@ -689,26 +732,122 @@ func cmdSkills(m *Model, rest string) (SlashActionOutcome, error) {
 			return SlashActionOutcome{Handled: true, IsError: true, Notice: err.Error()}, nil
 		}
 		header := fmt.Sprintf("# Skill: %s (%s)\n%s", skill.Name, nonEmptyOr(skill.Scope, "global"), skill.Description)
+		if len(skill.Resources) > 0 {
+			var rb strings.Builder
+			rb.WriteString("\n\nResources:")
+			for _, res := range skill.Resources {
+				fmt.Fprintf(&rb, "\n- %s", res.Path)
+				if res.Size > 0 {
+					fmt.Fprintf(&rb, " (%d bytes)", res.Size)
+				}
+			}
+			header += rb.String()
+		}
 		if strings.TrimSpace(skill.Body) != "" {
 			header += "\n\n" + strings.TrimSpace(skill.Body)
+		}
+		if skill.BodyTruncated {
+			header += "\n\n[Skill body truncated to fit output budget.]"
 		}
 		return SlashActionOutcome{Handled: true, Notice: header}, nil
 	}
 
-	metas, err := prompt.DiscoverSkills(globalDir, projectRoot)
+	report, err := prompt.DiscoverSkillsReport(globalDir, projectRoot)
 	if err != nil {
 		return SlashActionOutcome{Handled: true, IsError: true, Notice: "Failed to discover skills: " + err.Error()}, nil
 	}
-	if len(metas) == 0 {
-		return SlashActionOutcome{Handled: true, Notice: "No skills found. Add SKILL.md under ~/.config/apollo/skills/<name>/ or .apollo/skills/<name>/."}, nil
+	if len(report.Skills) == 0 {
+		msg := "No skills found. Add SKILL.md under ~/.config/apollo/skills/<name>/ or .apollo/skills/<name>/."
+		if len(report.Warnings) > 0 {
+			msg += "\nWarnings:\n- " + strings.Join(report.Warnings, "\n- ")
+		}
+		return SlashActionOutcome{Handled: true, Notice: msg}, nil
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "Available skills (%d):\n", len(metas))
-	for _, meta := range metas {
+	fmt.Fprintf(&b, "Available skills (%d):\n", len(report.Skills))
+	for _, meta := range report.Skills {
 		fmt.Fprintf(&b, "- %s [%s]: %s\n", meta.Name, meta.Scope, meta.Description)
+		if len(meta.Resources) > 0 {
+			paths := make([]string, 0, len(meta.Resources))
+			for _, r := range meta.Resources {
+				paths = append(paths, r.Path)
+			}
+			fmt.Fprintf(&b, "  resources: %s\n", strings.Join(paths, ", "))
+		}
+	}
+	if len(report.Warnings) > 0 {
+		b.WriteString("Warnings:\n- ")
+		b.WriteString(strings.Join(report.Warnings, "\n- "))
+		b.WriteString("\n")
 	}
 	b.WriteString("Use /skills <name> to load a skill's full instructions.")
 	return SlashActionOutcome{Handled: true, Notice: strings.TrimSpace(b.String())}, nil
+}
+
+func cmdReload(m *Model) SlashActionOutcome {
+	globalDir := strings.TrimSpace(m.opts.GlobalConfigDir)
+	if globalDir == "" {
+		dir, err := prompt.DefaultGlobalConfigDir()
+		if err != nil {
+			return SlashActionOutcome{Handled: true, IsError: true, Notice: "Cannot resolve global config dir: " + err.Error()}
+		}
+		globalDir = dir
+	}
+	projectRoot := strings.TrimSpace(m.opts.ProjectRoot)
+	if projectRoot == "" {
+		if wd, err := os.Getwd(); err == nil {
+			projectRoot = wd
+		}
+	}
+	report, err := prompt.DiscoverSkillsReport(globalDir, projectRoot)
+	if err != nil {
+		return SlashActionOutcome{Handled: true, IsError: true, Notice: "Reload failed (skills): " + err.Error()}
+	}
+	sp, err := prompt.Build(prompt.BuildOptions{
+		ProjectRoot:     projectRoot,
+		GlobalConfigDir: globalDir,
+		Skills:          report.Skills,
+	})
+	if err != nil {
+		return SlashActionOutcome{Handled: true, IsError: true, Notice: "Reload failed: " + err.Error()}
+	}
+	if m.opts.Agent != nil {
+		m.opts.Agent.UpdateSystemPrompt(sp.CacheablePrefix, sp.DynamicSuffix)
+	}
+	var b strings.Builder
+	b.WriteString("Reloaded instructions and skills.")
+	if src := sp.Instructions.ProjectSource; src != "" {
+		fmt.Fprintf(&b, "\nProject instructions: %s (%d file(s))", src, len(sp.Instructions.ProjectFiles))
+	}
+	fmt.Fprintf(&b, "\nSkills: %d", len(report.Skills))
+	if sp.Truncated {
+		b.WriteString("\nNote: instruction content was truncated to fit the token budget.")
+	}
+	warnings := append([]string(nil), sp.Instructions.Warnings...)
+	warnings = append(warnings, report.Warnings...)
+	if len(warnings) > 0 {
+		b.WriteString("\nWarnings:\n- ")
+		b.WriteString(strings.Join(warnings, "\n- "))
+	}
+	return SlashActionOutcome{Handled: true, Notice: b.String()}
+}
+
+func cmdVerify(ctx context.Context, m *Model, rest string) (SlashActionOutcome, error) {
+	cmds := m.opts.Config.VerifyCommands
+	if trimmed := strings.TrimSpace(rest); trimmed != "" {
+		cmds = []string{trimmed}
+	}
+	if len(cmds) == 0 {
+		return SlashActionOutcome{Handled: true, Notice: "No verification commands configured. Add \"verify_commands\" to config.json or run /verify <command>."}, nil
+	}
+	if m.opts.Agent == nil {
+		return SlashActionOutcome{Handled: true, IsError: true, Notice: "No agent configured."}, nil
+	}
+	summary, failed, err := m.opts.Agent.VerifyNow(ctx, cmds)
+	if err != nil {
+		return SlashActionOutcome{Handled: true, IsError: true, Notice: "Verification error: " + err.Error()}, nil
+	}
+	return SlashActionOutcome{Handled: true, IsError: failed, Notice: summary}, nil
 }
 
 func configFilePath() string {
@@ -770,6 +909,28 @@ func cmdSessions(m *Model, rest string) (SlashActionOutcome, error) {
 	if m.opts.Store == nil {
 		return SlashActionOutcome{Handled: true, IsError: true, Notice: "Session store is not configured."}, nil
 	}
+	rest = strings.TrimSpace(rest)
+	if rest != "" {
+		fields := strings.Fields(rest)
+		action := strings.ToLower(fields[0])
+		switch action {
+		case "delete", "rm":
+			if len(fields) < 2 {
+				return SlashActionOutcome{Handled: true, IsError: true, Notice: "Usage: /sessions delete <session-id>"}, nil
+			}
+			msg, err := m.deleteSavedSession(fields[1])
+			if err != nil {
+				return SlashActionOutcome{Handled: true, IsError: true, Notice: "Failed to delete session: " + err.Error()}, nil
+			}
+			return SlashActionOutcome{Handled: true, Notice: msg}, nil
+		case "delete-all", "clear-all":
+			msg, err := m.deleteAllSavedSessions()
+			if err != nil {
+				return SlashActionOutcome{Handled: true, IsError: true, Notice: "Failed to delete all sessions: " + err.Error()}, nil
+			}
+			return SlashActionOutcome{Handled: true, Notice: msg}, nil
+		}
+	}
 	sessions, err := m.opts.Store.ListSessions()
 	if err != nil {
 		return SlashActionOutcome{Handled: true, IsError: true, Notice: "Failed to load sessions: " + err.Error()}, nil
@@ -777,8 +938,8 @@ func cmdSessions(m *Model, rest string) (SlashActionOutcome, error) {
 	if len(sessions) == 0 {
 		return SlashActionOutcome{Handled: true, Notice: "No saved sessions found."}, nil
 	}
-	if id := strings.TrimSpace(rest); id != "" {
-		if err := m.switchSession(id); err != nil {
+	if rest != "" {
+		if err := m.switchSession(rest); err != nil {
 			return SlashActionOutcome{Handled: true, IsError: true, Notice: "Failed to load session: " + err.Error()}, nil
 		}
 		return SlashActionOutcome{
@@ -789,21 +950,167 @@ func cmdSessions(m *Model, rest string) (SlashActionOutcome, error) {
 	return SlashActionOutcome{
 		Handled:     true,
 		OpenPicker:  PickerSessions,
-		PickerItems: sessionPickerItems(sessions),
+		PickerItems: sessionPickerItems(sessions, m.opts.Store),
 	}, nil
 }
 
-func sessionPickerItems(sessions []db.Session) []PickerItem {
+// startFreshSessionState creates and binds a new persisted session while
+// clearing all visible and in-memory conversation state. It is used when the
+// active session (or all sessions) is deleted.
+func (m *Model) startFreshSessionState() error {
+	id := generateSessionID(m.now())
+	title := "New session"
+	if m.opts.Store != nil {
+		if err := m.opts.Store.CreateSession(id, title); err != nil {
+			return err
+		}
+	}
+	if m.opts.Agent != nil {
+		m.opts.Agent.NewSession(id)
+	}
+	m.setPins(nil)
+	m.blocks = nil
+	m.toolBlockByID = make(map[string]int)
+	m.queuedBlockBy = make(map[string]int)
+	m.activeStreamID = ""
+	m.activeThinkID = ""
+	m.usedContext = 0
+	m.resetUsageTracking()
+	m.clearAutocomplete()
+	m.sessionID = id
+	m.sessionTitle = title
+	return nil
+}
+
+func (m *Model) clearSessionStateAfterDeleteFailure() {
+	if m.opts.Agent != nil {
+		m.opts.Agent.NewSession("")
+	}
+	m.setPins(nil)
+	m.blocks = nil
+	m.toolBlockByID = make(map[string]int)
+	m.queuedBlockBy = make(map[string]int)
+	m.activeStreamID = ""
+	m.activeThinkID = ""
+	m.usedContext = 0
+	m.resetUsageTracking()
+	m.clearAutocomplete()
+	m.sessionID = ""
+	m.sessionTitle = ""
+}
+
+func (m *Model) deleteSavedSession(id string) (string, error) {
+	if m.IsRunning() {
+		return "", fmt.Errorf("cannot delete sessions while the agent is running; press Esc first")
+	}
+	if m.opts.Store == nil {
+		return "", fmt.Errorf("session store is not configured")
+	}
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return "", fmt.Errorf("session id is required")
+	}
+	if _, err := m.opts.Store.GetSession(id); err != nil {
+		return "", fmt.Errorf("session %s: %w", id, err)
+	}
+	wasActive := id == m.sessionID
+	if err := m.opts.Store.DeleteSession(id); err != nil {
+		return "", err
+	}
+	if !wasActive {
+		return fmt.Sprintf("Deleted session %s.", id), nil
+	}
+	if err := m.startFreshSessionState(); err != nil {
+		m.clearSessionStateAfterDeleteFailure()
+		return "", fmt.Errorf("deleted session %s but failed to start a new session: %w", id, err)
+	}
+	return fmt.Sprintf("Deleted active session %s. Started new session %s.", id, m.sessionID), nil
+}
+
+func (m *Model) deleteAllSavedSessions() (string, error) {
+	if m.IsRunning() {
+		return "", fmt.Errorf("cannot delete sessions while the agent is running; press Esc first")
+	}
+	if m.opts.Store == nil {
+		return "", fmt.Errorf("session store is not configured")
+	}
+	count, err := m.opts.Store.DeleteAllSessions()
+	if err != nil {
+		return "", err
+	}
+	if err := m.startFreshSessionState(); err != nil {
+		m.clearSessionStateAfterDeleteFailure()
+		return "", fmt.Errorf("deleted %d sessions but failed to start a new session: %w", count, err)
+	}
+	return fmt.Sprintf("Deleted all %d sessions. Started new session %s.", count, m.sessionID), nil
+}
+
+func deriveSessionTitleFromPrompt(prompt string) string {
+	for _, line := range strings.Split(prompt, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		title := strings.Join(fields, " ")
+		runes := []rune(title)
+		if len(runes) > 60 {
+			title = string(runes[:59]) + "…"
+		}
+		return title
+	}
+	return ""
+}
+
+// maybeUpdateSessionTitle replaces the default "New session" title with the
+// first meaningful prompt so saved sessions stay distinguishable in /sessions.
+func (m *Model) maybeUpdateSessionTitle(prompt string) {
+	if m.opts.Store == nil || strings.TrimSpace(m.sessionID) == "" {
+		return
+	}
+	current := strings.TrimSpace(m.sessionTitle)
+	if current != "" && !strings.EqualFold(current, "New session") {
+		return
+	}
+	derived := deriveSessionTitleFromPrompt(prompt)
+	if derived == "" || strings.EqualFold(derived, "New session") {
+		return
+	}
+	if err := m.opts.Store.UpdateSessionTitle(m.sessionID, derived); err != nil {
+		m.appendNotice("Failed to update session title: "+err.Error(), true)
+		return
+	}
+	m.sessionTitle = derived
+}
+
+func sessionPickerItems(sessions []db.Session, stores ...*db.Store) []PickerItem {
+	var store *db.Store
+	if len(stores) > 0 {
+		store = stores[0]
+	}
 	items := make([]PickerItem, 0, len(sessions))
 	for _, s := range sessions {
 		title := strings.TrimSpace(s.Title)
 		if title == "" {
 			title = "(untitled)"
 		}
+		detail := title
+		if store != nil {
+			count, err := store.SessionMessageCount(s.ID)
+			if err == nil {
+				label := fmt.Sprintf("%d messages", count)
+				switch count {
+				case 0:
+					label = "empty"
+				case 1:
+					label = "1 message"
+				}
+				detail = fmt.Sprintf("%s · %s", title, label)
+			}
+		}
 		items = append(items, PickerItem{
 			ID:     s.ID,
 			Label:  s.ID,
-			Detail: title,
+			Detail: detail,
 		})
 	}
 	return items
@@ -831,25 +1138,14 @@ func (m *Model) switchSession(id string) error {
 	if err != nil {
 		return fmt.Errorf("session %s: %w", id, err)
 	}
-	records, err := m.opts.Store.Messages(id)
+	restored, err := agent.LoadSessionHistory(m.opts.Store, id)
 	if err != nil {
-		return fmt.Errorf("load messages: %w", err)
+		return fmt.Errorf("load session history: %w", err)
 	}
-	pins, err := m.opts.Store.Pins(id)
-	if err != nil {
-		return fmt.Errorf("load pins: %w", err)
-	}
-
-	history := make([]provider.Message, 0, len(records))
-	blocks := make([]ChatBlock, 0, len(records))
-	var maxTurn int64
-	for _, rec := range records {
-		if rec.Turn > maxTurn {
-			maxTurn = rec.Turn
-		}
+	blocks := make([]ChatBlock, 0, len(restored.Records))
+	for _, rec := range restored.Records {
 		switch provider.Role(rec.Role) {
 		case provider.RoleUser:
-			history = append(history, provider.Message{Role: provider.RoleUser, Content: rec.Content})
 			blocks = append(blocks, ChatBlock{
 				ID:        m.newBlockID("u"),
 				Kind:      BlockUser,
@@ -858,7 +1154,6 @@ func (m *Model) switchSession(id string) error {
 				StartedAt: m.now(),
 			})
 		case provider.RoleAssistant:
-			history = append(history, provider.Message{Role: provider.RoleAssistant, Content: rec.Content})
 			blocks = append(blocks, ChatBlock{
 				ID:        m.newBlockID("as"),
 				Kind:      BlockAssistant,
@@ -867,8 +1162,8 @@ func (m *Model) switchSession(id string) error {
 				StartedAt: m.now(),
 			})
 		default:
-			// Persisted tool summaries are shown for transcript context; they
-			// are not replayed as raw tool-call frames to the provider.
+			// Persisted tool summaries are shown for transcript context; the
+			// provider history is reconstructed from structured metadata.
 			blocks = append(blocks, ChatBlock{
 				ID:        m.newBlockID("n"),
 				Kind:      BlockInfo,
@@ -877,20 +1172,17 @@ func (m *Model) switchSession(id string) error {
 			})
 		}
 	}
-	pinStrings := make([]string, 0, len(pins))
-	for _, p := range pins {
-		if t := strings.TrimSpace(p.Content); t != "" {
-			pinStrings = append(pinStrings, t)
-		}
-	}
 
 	if m.opts.Agent != nil {
-		m.opts.Agent.RestoreSession(sess.ID, history, pinStrings, maxTurn)
+		m.opts.Agent.RestoreSession(sess.ID, restored.History, restored.Pins, restored.NextTurn)
 	}
 	m.sessionID = sess.ID
 	m.sessionTitle = sess.Title
-	m.setPins(pinStrings)
+	m.setPins(restored.Pins)
 	m.blocks = blocks
+	for _, warn := range restored.Warnings {
+		m.appendNotice("Session warning: "+warn, true)
+	}
 	m.rebuildBlockIndexes()
 	m.activeStreamID = ""
 	m.activeThinkID = ""
@@ -1044,7 +1336,10 @@ func (m *Model) formatHelp() string {
 	b.WriteString("  Ctrl+O           Expand/collapse latest thinking or tool block\n")
 	b.WriteString("  Esc              Cancel active stream/tool\n")
 	b.WriteString("  Up (empty input) Pop latest queued prompt back into input\n")
-	b.WriteString("  Ctrl+C           Clear input; press twice within 2s to exit")
+	b.WriteString("  Ctrl+C           Clear input; press twice within 2s to exit\n")
+	b.WriteString("\nStatus bar:\n")
+	b.WriteString("  Context          current context-window occupancy / model limit (percent)\n")
+	b.WriteString("  Tokens           cumulative session tokens (↑ input / ↓ output); /usage for breakdown")
 	return b.String()
 }
 
@@ -1109,7 +1404,9 @@ func (m *Model) formatUsageReport() string {
 	fmt.Fprintf(&b, "Cache read: %d (cache_read)\n", grand.CacheReadTokens)
 	fmt.Fprintf(&b, "Cache write: %d (cache_write)\n", grand.CacheWriteTokens)
 	fmt.Fprintf(&b, "Total: %d\n", grand.total())
+	fmt.Fprintf(&b, "Compact total: %s tokens\n", FormatTokenCount(grand.total()))
 	fmt.Fprintf(&b, "Context: %d/%d (%s)\n", m.usedContext, m.maxContext, FormatContextPercent(m.usedContext, m.maxContext))
+	fmt.Fprintf(&b, "Context compact: %s — current context window occupancy (not cumulative token usage)\n", FormatContextUsage(m.usedContext, m.maxContext))
 
 	b.WriteString("\nPer model:\n")
 	if len(m.usageByModel) == 0 {

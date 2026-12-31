@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -54,7 +55,23 @@ func (t *WriteFileTool) Execute(ctx context.Context, sess *SessionContext, args 
 	if err != nil {
 		return ExecResult{IsError: true, Output: err.Error()}, nil
 	}
-	if err := t.boundary.AuthorizeWrite(ctx, sess, "write_file", canonical, relSlash, inside); err != nil {
+	preview := fmt.Sprintf("Write %d bytes to %s", len(in.Content), relSlash)
+	diffPreview := ""
+	if inside || sess.getMode() == ModeAdmin {
+		oldText := ""
+		if info, statErr := os.Stat(canonical); statErr == nil && !info.IsDir() && info.Size() <= 2*1024*1024 {
+			if raw, readErr := os.ReadFile(canonical); readErr == nil {
+				oldText = string(bytes.ReplaceAll(raw, []byte("\r\n"), []byte("\n")))
+			}
+		}
+		newText := string(bytes.ReplaceAll([]byte(in.Content), []byte("\r\n"), []byte("\n")))
+		diffText, added, removed := buildUnifiedDiff(relSlash, oldText, newText)
+		diffPreview = boundApprovalPreview(diffText)
+		preview = fmt.Sprintf("Write %s (%d bytes, +%d -%d)", relSlash, len(in.Content), added, removed)
+	} else {
+		preview = fmt.Sprintf("Write %d bytes to %s [OUTSIDE PROJECT ROOT]", len(in.Content), canonical)
+	}
+	if err := t.boundary.AuthorizeWritePreview(ctx, sess, "write_file", canonical, relSlash, inside, preview, diffPreview); err != nil {
 		return ExecResult{IsError: true, Output: err.Error()}, nil
 	}
 
@@ -85,6 +102,8 @@ func (t *WriteFileTool) Execute(ctx context.Context, sess *SessionContext, args 
 	return ExecResult{
 		Output:      fmt.Sprintf("Wrote %d bytes to %s", len(data), relSlash),
 		Summary:     fmt.Sprintf("Wrote %s (%dB)", relSlash, len(data)),
+		Diff:        diffPreview,
+		Mutated:     true,
 		MutatedPath: canonical,
 	}, nil
 }

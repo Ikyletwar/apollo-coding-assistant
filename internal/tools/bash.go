@@ -165,6 +165,7 @@ func (t *BashTool) Execute(ctx context.Context, sess *SessionContext, args json.
 	return ExecResult{
 		Output:  formatted,
 		Summary: "Ran " + summary,
+		Mutated: !isSafeReadOnlyCommand(cmdStr),
 	}, nil
 }
 

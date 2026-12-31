@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // Config contains provider selection and optional model overrides.
@@ -17,6 +18,22 @@ type Config struct {
 	Providers     map[string]Provider        `json:"providers,omitempty"`
 	Models        map[string]ThinkingProfile `json:"models,omitempty"`
 	MCPServers    map[string]MCPServer       `json:"mcp_servers,omitempty"`
+
+	// DetectedContextWindows carries model limits discovered from a live
+	// provider /models endpoint at startup. It is runtime-only and never
+	// persisted to config.json.
+	DetectedContextWindows map[string]int `json:"-"`
+
+	// Optional runtime limits and safety configuration. Zero values select
+	// Apollo's built-in safe defaults.
+	MaxIterations   int      `json:"max_iterations,omitempty"`
+	MaxToolCalls    int      `json:"max_tool_calls,omitempty"`
+	MaxOutputTokens int      `json:"max_output_tokens,omitempty"`
+	ContextWindow   int      `json:"context_window,omitempty"`
+	RunTimeoutSec   int      `json:"run_timeout_sec,omitempty"`
+	TokenBudget     int      `json:"token_budget,omitempty"`
+	PermissionMode  string   `json:"permission_mode,omitempty"`
+	VerifyCommands  []string `json:"verify_commands,omitempty"`
 }
 
 // Provider describes a built-in or custom API endpoint. Type is the adapter
@@ -29,23 +46,86 @@ type Provider struct {
 
 // MCPServer describes a configured MCP server.
 type MCPServer struct {
-	Type       string            `json:"type,omitempty"`
-	Command    string            `json:"command,omitempty"`
-	Args       []string          `json:"args,omitempty"`
-	Env        map[string]string `json:"env,omitempty"`
-	Dir        string            `json:"dir,omitempty"`
-	URL        string            `json:"url,omitempty"`
-	Headers    map[string]string `json:"headers,omitempty"`
-	TimeoutSec int               `json:"timeout_sec,omitempty"`
-	Disabled   bool              `json:"disabled,omitempty"`
-	MaxDescLen int               `json:"max_desc_len,omitempty"`
+	Type              string            `json:"type,omitempty"`
+	Command           string            `json:"command,omitempty"`
+	Args              []string          `json:"args,omitempty"`
+	Env               map[string]string `json:"env,omitempty"`
+	Dir               string            `json:"dir,omitempty"`
+	URL               string            `json:"url,omitempty"`
+	Headers           map[string]string `json:"headers,omitempty"`
+	TimeoutSec        int               `json:"timeout_sec,omitempty"`
+	ConnectTimeoutSec int               `json:"connect_timeout_sec,omitempty"`
+	Disabled          bool              `json:"disabled,omitempty"`
+	MaxDescLen        int               `json:"max_desc_len,omitempty"`
 }
 
-// ThinkingProfile overrides reasoning capabilities for a model ID.
+// ThinkingProfile overrides reasoning capabilities and model limits for a
+// model ID. Optional API/capability fields let operator configuration select
+// endpoints (for example an OpenAI /responses or /chat/completions endpoint)
+// without embedding provider-specific assumptions in agent logic.
 type ThinkingProfile struct {
-	ThinkingLevels  []string `json:"thinking_levels,omitempty"`
-	ReasoningEffort string   `json:"reasoning_effort,omitempty"`
-	BudgetTokens    int      `json:"budget_tokens,omitempty"`
+	ThinkingLevels    []string `json:"thinking_levels,omitempty"`
+	ReasoningEffort   string   `json:"reasoning_effort,omitempty"`
+	BudgetTokens      int      `json:"budget_tokens,omitempty"`
+	ContextWindow     int      `json:"context_window,omitempty"`
+	MaxOutputTokens   int      `json:"max_output_tokens,omitempty"`
+	API               string   `json:"api,omitempty"`
+	SupportsTools     *bool    `json:"supports_tools,omitempty"`
+	SupportsStreaming *bool    `json:"supports_streaming,omitempty"`
+}
+
+// EffectiveContextWindow resolves the context window for a model. Explicit
+// per-model configuration wins, then the global config value, then a caller
+// fallback. When no explicit limit is supplied, runtime metadata discovered
+// from the provider and built-in model-family detection are used before the
+// 128k safety default.
+func (c Config) EffectiveContextWindow(model string, fallback int) int {
+	key := strings.TrimSpace(model)
+	if p, ok := c.Models[key]; ok && p.ContextWindow > 0 {
+		return p.ContextWindow
+	}
+	// Match model IDs case-insensitively when the exact key is absent.
+	if key != "" {
+		for name, p := range c.Models {
+			if strings.EqualFold(strings.TrimSpace(name), key) && p.ContextWindow > 0 {
+				return p.ContextWindow
+			}
+		}
+	}
+	if c.ContextWindow > 0 {
+		return c.ContextWindow
+	}
+	if fallback > 0 {
+		return fallback
+	}
+	if c.DetectedContextWindows != nil {
+		if window := c.DetectedContextWindows[key]; window > 0 {
+			return window
+		}
+		for name, window := range c.DetectedContextWindows {
+			if strings.EqualFold(strings.TrimSpace(name), key) && window > 0 {
+				return window
+			}
+		}
+	}
+	if window := InferContextWindow(key); window > 0 {
+		return window
+	}
+	return defaultContextWindow
+}
+
+// EffectiveMaxOutputTokens resolves the max output tokens for a model.
+func (c Config) EffectiveMaxOutputTokens(model string, fallback int) int {
+	if p, ok := c.Models[strings.TrimSpace(model)]; ok && p.MaxOutputTokens > 0 {
+		return p.MaxOutputTokens
+	}
+	if c.MaxOutputTokens > 0 {
+		return c.MaxOutputTokens
+	}
+	if fallback > 0 {
+		return fallback
+	}
+	return 0
 }
 
 // Default returns an empty, usable configuration without embedded credentials.

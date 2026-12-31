@@ -100,8 +100,29 @@ type anthropicRequest struct {
 	Stream      bool                     `json:"stream"`
 }
 
-// ChatStream sends a streaming request to Anthropic /v1/messages.
+// ChatStream sends a streaming request to Anthropic /v1/messages. Explicit
+// API selectors other than Anthropic's messages API are rejected with
+// UnsupportedCapabilityError so misconfiguration never silently hits the
+// wrong endpoint.
 func (p *AnthropicProvider) ChatStream(ctx context.Context, req ChatRequest) (<-chan StreamEvent, error) {
+	if err := validateCommonRequest(p, req); err != nil {
+		return nil, err
+	}
+	api := strings.TrimSpace(req.API)
+	if api == "" {
+		api = strings.TrimSpace(req.ThinkingProfile.API)
+	}
+	if req.UseResponsesAPI {
+		return nil, &UnsupportedCapabilityError{Provider: p.name, Model: req.Model, Capability: "api", Detail: "Anthropic adapter does not support the OpenAI responses API"}
+	}
+	if api != "" {
+		switch strings.ToLower(api) {
+		case "messages", "messages_api", "anthropic_messages", "/messages", "v1/messages", "anthropic":
+			// supported
+		default:
+			return nil, &UnsupportedCapabilityError{Provider: p.name, Model: req.Model, Capability: "api", Detail: fmt.Sprintf("API %q is not supported by the Anthropic adapter", api)}
+		}
+	}
 	normalized := NormalizeMessagesForVendor(req.Messages, VendorAnthropic)
 	thinking := ResolveThinking(req.Model, req.ThinkingLevel, req.ThinkingProfile)
 
@@ -214,10 +235,7 @@ func (p *AnthropicProvider) ChatStream(ctx context.Context, req ChatRequest) (<-
 		wireTools = append(wireTools, tool)
 	}
 
-	maxTokens := req.MaxTokens
-	if maxTokens <= 0 {
-		maxTokens = 8192
-	}
+	maxTokens := resolvedMaxTokens(req, 8192)
 
 	wire := anthropicRequest{
 		Model:       req.Model,
@@ -287,6 +305,7 @@ func (p *AnthropicProvider) readAnthropicSSE(ctx context.Context, body io.ReadCl
 	blocks := make(map[int]*activeBlock)
 	var usage Usage
 	stopReason := ""
+	sawMessageStop := false
 
 	for scanner.Scan() {
 		if ctx.Err() != nil {
@@ -400,6 +419,7 @@ func (p *AnthropicProvider) readAnthropicSSE(ctx context.Context, body io.ReadCl
 			}
 
 		case "message_stop":
+			sawMessageStop = true
 			uCopy := usage
 			sendEvent(ctx, out, StreamEvent{Type: EventUsage, Usage: &uCopy})
 			sendEvent(ctx, out, StreamEvent{Type: EventDone, StopReason: stopReason})
@@ -421,7 +441,14 @@ func (p *AnthropicProvider) readAnthropicSSE(ctx context.Context, body io.ReadCl
 		sendEvent(ctx, out, StreamEvent{Type: EventError, Err: fmt.Errorf("read anthropic stream: %w", err)})
 		return
 	}
+	if ctx.Err() != nil {
+		return
+	}
 	uCopy := usage
 	sendEvent(ctx, out, StreamEvent{Type: EventUsage, Usage: &uCopy})
+	if !sawMessageStop {
+		sendEvent(ctx, out, StreamEvent{Type: EventError, Err: fmt.Errorf("anthropic stream ended before message_stop: %w", io.ErrUnexpectedEOF)})
+		return
+	}
 	sendEvent(ctx, out, StreamEvent{Type: EventDone, StopReason: stopReason})
 }

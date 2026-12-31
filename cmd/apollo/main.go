@@ -18,7 +18,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"sort"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -36,7 +36,6 @@ import (
 
 const (
 	version                  = "1.0.0"
-	defaultMaxContextTokens  = 128000
 	sessionIDTitleMaxRunes   = 60
 	headlessStdinBannerStart = "Piped input:"
 )
@@ -51,6 +50,8 @@ Usage:
   cat file | apollo -p "analyze" Run headless with piped stdin as extra context
   apollo --continue              Continue the most recent saved session
   apollo --session <id>          Resume a specific saved SQLite session
+  apollo --mode <mode>           Override permission mode: plan|normal|yolo|admin
+  apollo --json                  Print machine-readable JSON in headless mode
   apollo --version               Print version
   apollo --help                  Show this help
 
@@ -73,6 +74,8 @@ type cliOptions struct {
 	prompt          string
 	continueSession bool
 	sessionID       string
+	mode            string
+	jsonOutput      bool
 	showVersion     bool
 }
 
@@ -87,6 +90,8 @@ func parseFlags(args []string, stderr io.Writer) (cliOptions, error) {
 	fs.StringVar(&opts.prompt, "p", "", "Run a one-shot headless prompt and print the final answer to stdout")
 	fs.BoolVar(&opts.continueSession, "continue", false, "Continue the most recent saved session")
 	fs.StringVar(&opts.sessionID, "session", "", "Resume a specific saved SQLite session ID")
+	fs.StringVar(&opts.mode, "mode", "", "Override permission mode: plan, normal, yolo, or admin")
+	fs.BoolVar(&opts.jsonOutput, "json", false, "Print machine-readable JSON results in headless mode")
 	fs.BoolVar(&opts.showVersion, "version", false, "Print version and exit")
 
 	if err := fs.Parse(args); err != nil {
@@ -97,6 +102,11 @@ func parseFlags(args []string, stderr io.Writer) (cliOptions, error) {
 	}
 	if opts.continueSession && strings.TrimSpace(opts.sessionID) != "" {
 		return opts, fmt.Errorf("--continue and --session cannot be used together")
+	}
+	if strings.TrimSpace(opts.mode) != "" {
+		if _, ok := tools.ParsePermissionMode(strings.ToLower(strings.TrimSpace(opts.mode))); !ok {
+			return opts, fmt.Errorf("invalid --mode %q (expected plan, normal, yolo, or admin)", opts.mode)
+		}
 	}
 	return opts, nil
 }
@@ -144,6 +154,12 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdinTTY bool, std
 		return 1
 	}
 
+	permissionMode, err := resolvePermissionMode(cfg, opts.mode)
+	if err != nil {
+		fmt.Fprintf(stderr, "apollo: %v\n", err)
+		return 1
+	}
+
 	providerName, model, err := resolveActiveModel(cfg)
 	if err != nil {
 		fmt.Fprintf(stderr, "apollo: %v (config: %s)\n", err, configPath)
@@ -153,6 +169,19 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdinTTY bool, std
 	if err != nil {
 		fmt.Fprintf(stderr, "apollo: build provider %q: %v\n", providerName, err)
 		return 1
+	}
+	// Interactive mode starts from the last cached provider catalog for instant
+	// rendering, then refreshes live in the TUI background. Headless mode never
+	// makes an extra startup request and relies on explicit config plus
+	// model-family detection.
+	var initialModelOptions []tui.ModelOption
+	var modelRefresher func(context.Context, string, string) ([]tui.ModelOption, map[string]int, error)
+	if !headless {
+		cache := loadModelCatalogCache(modelCatalogCachePath(globalDir))
+		catalogs := catalogsFromModelCache(cache)
+		cfg.DetectedContextWindows = mergeDetectedContextWindows(cfg.DetectedContextWindows, flattenCatalogContextWindows(catalogs))
+		initialModelOptions = buildModelOptionsFromCatalogs(cfg, providerName, model, catalogs)
+		modelRefresher = newModelCatalogRefresher(cfg, globalDir)
 	}
 
 	projectRoot, err := os.Getwd()
@@ -193,7 +222,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdinTTY bool, std
 	locks := tools.NewFileLockMap()
 	mcpServers := make([]mcp.ServerConfig, 0, len(cfg.MCPServers))
 	for name, s := range cfg.MCPServers {
-		mcpServers = append(mcpServers, mcp.ServerConfig{Name: name, Transport: mcp.Transport(s.Type), Command: s.Command, Args: s.Args, Env: s.Env, Dir: s.Dir, URL: s.URL, Headers: s.Headers, TimeoutSec: s.TimeoutSec, Disabled: s.Disabled, MaxDescLen: s.MaxDescLen})
+		mcpServers = append(mcpServers, mcp.ServerConfig{Name: name, Transport: mcp.Transport(s.Type), Command: s.Command, Args: s.Args, Env: s.Env, Dir: s.Dir, URL: s.URL, Headers: s.Headers, TimeoutSec: s.TimeoutSec, ConnectTimeoutSec: s.ConnectTimeoutSec, Disabled: s.Disabled, MaxDescLen: s.MaxDescLen})
 	}
 	mcpClient := mcp.NewClient(mcpServers, nil)
 	defer mcpClient.Close()
@@ -212,23 +241,34 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdinTTY bool, std
 		return 1
 	}
 
-	skills, err := prompt.DiscoverSkills(globalDir, projectRoot)
+	skillReport, err := prompt.DiscoverSkillsReport(globalDir, projectRoot)
 	if err != nil {
 		fmt.Fprintf(stderr, "apollo: discover skills: %v\n", err)
 		return 1
 	}
+	for _, warning := range skillReport.Warnings {
+		fmt.Fprintf(stderr, "apollo: skills warning: %s\n", warning)
+	}
 	sysPrompt, err := prompt.Build(prompt.BuildOptions{
 		ProjectRoot:     projectRoot,
 		GlobalConfigDir: globalDir,
-		Skills:          skills,
+		Skills:          skillReport.Skills,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "apollo: build system prompt: %v\n", err)
 		return 1
 	}
+	for _, warning := range sysPrompt.Instructions.Warnings {
+		fmt.Fprintf(stderr, "apollo: instructions warning: %s\n", warning)
+	}
+	if sysPrompt.Truncated {
+		fmt.Fprintln(stderr, "apollo: note: instruction hierarchy was truncated to fit the configured token budget")
+	}
 
 	contextManager := agent.NewContextManager(agent.ContextConfig{
-		MaxContextTokens: defaultMaxContextTokens,
+		// Zero lets each request resolve the context window for the active
+		// model from config, provider metadata, or model-family detection.
+		MaxContextTokens: 0,
 		CompactModel:     cfg.CompactModel,
 		DefaultModel:     model,
 		Completer: providerCompactionCompleter{
@@ -248,9 +288,9 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdinTTY bool, std
 		Store:            store,
 		SessionID:        sess.ID,
 		ActiveModel:      model,
-		MaxContextTokens: defaultMaxContextTokens,
+		MaxContextTokens: 0,
 		AppConfig:        cfg,
-		PermissionMode:   tools.ModeNormal,
+		PermissionMode:   permissionMode,
 		SystemPrefix:     sysPrompt.CacheablePrefix,
 		SystemSuffix:     sysPrompt.DynamicSuffix,
 		ThinkingLevel:    provider.ThinkingNone,
@@ -258,10 +298,13 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdinTTY bool, std
 
 	var pins []string
 	if resumed {
-		history, loadedPins, nextTurn, loadErr := loadSessionState(store, sess.ID)
+		history, loadedPins, nextTurn, warnings, loadErr := loadSessionState(store, sess.ID)
 		if loadErr != nil {
 			fmt.Fprintf(stderr, "apollo: load session %s: %v\n", sess.ID, loadErr)
 			return 1
+		}
+		for _, warning := range warnings {
+			fmt.Fprintf(stderr, "apollo: session warning: %s\n", warning)
 		}
 		ag.RestoreSession(sess.ID, history, loadedPins, nextTurn)
 		pins = loadedPins
@@ -272,7 +315,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdinTTY bool, std
 
 	if headless {
 		ag.SetApprovalFunc(cliApprovalFunc(stderr))
-		return runHeadless(ctx, ag, promptText, stdout, stderr)
+		return runHeadless(ctx, ag, promptText, stdout, stderr, opts.jsonOutput)
 	}
 
 	return runTUI(ctx, tui.Options{
@@ -287,10 +330,11 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdinTTY bool, std
 		SessionTitle:     sess.Title,
 		ActiveProvider:   providerName,
 		ActiveModel:      model,
-		Models:           buildModelOptionsWithFetched(cfg, providerName, model, fetchProviderModels(ctx, providerName, cfg.Providers[providerName])),
-		PermissionMode:   tools.ModeNormal,
+		Models:           initialModelOptions,
+		RefreshModels:    modelRefresher,
+		PermissionMode:   permissionMode,
 		ThinkingLevel:    provider.ThinkingNone,
-		MaxContextTokens: defaultMaxContextTokens,
+		MaxContextTokens: 0,
 		UsedContext:      ag.ContextUsed(),
 		InitialPins:      pins,
 	}, sess, resumed, stderr)
@@ -313,6 +357,21 @@ func resolveGlobalConfigDir() (string, error) {
 		return "", fmt.Errorf("resolve user config directory: %w", err)
 	}
 	return filepath.Join(dir, "apollo"), nil
+}
+
+func resolvePermissionMode(cfg config.Config, override string) (tools.PermissionMode, error) {
+	raw := strings.TrimSpace(override)
+	if raw == "" {
+		raw = strings.TrimSpace(cfg.PermissionMode)
+	}
+	if raw == "" {
+		return tools.ModeNormal, nil
+	}
+	mode, ok := tools.ParsePermissionMode(strings.ToLower(raw))
+	if !ok {
+		return "", fmt.Errorf("invalid permission_mode %q in configuration (expected plan, normal, yolo, or admin)", raw)
+	}
+	return mode, nil
 }
 
 func resolveProjectRoot(wd string) (string, error) {
@@ -354,12 +413,31 @@ func resolveActiveModel(cfg config.Config) (string, string, error) {
 	return providerName, model, nil
 }
 
+type fetchedProviderModel struct {
+	ID            string `json:"id"`
+	ContextWindow int    `json:"context_window,omitempty"`
+}
+
 func fetchProviderModels(ctx context.Context, providerName string, p config.Provider) []string {
+	infos := fetchProviderModelDetails(ctx, providerName, p)
+	out := make([]string, 0, len(infos))
+	for _, m := range infos {
+		out = append(out, m.ID)
+	}
+	return out
+}
+
+func fetchProviderModelDetails(ctx context.Context, providerName string, p config.Provider) []fetchedProviderModel {
+	models, _ := fetchProviderModelDetailsWithError(ctx, providerName, p)
+	return models
+}
+
+func fetchProviderModelDetailsWithError(ctx context.Context, providerName string, p config.Provider) ([]fetchedProviderModel, error) {
+	providerType := strings.ToLower(strings.TrimSpace(p.Type))
+	if providerType == "" {
+		providerType = strings.ToLower(strings.TrimSpace(providerName))
+	}
 	if strings.TrimSpace(p.BaseURL) == "" {
-		providerType := strings.ToLower(strings.TrimSpace(p.Type))
-		if providerType == "" {
-			providerType = strings.ToLower(strings.TrimSpace(providerName))
-		}
 		switch providerType {
 		case "openai":
 			p.BaseURL = "https://api.openai.com/v1"
@@ -372,7 +450,7 @@ func fetchProviderModels(ctx context.Context, providerName string, p config.Prov
 		}
 	}
 	if strings.TrimSpace(p.BaseURL) == "" {
-		return nil
+		return nil, fmt.Errorf("provider %q has no base URL", providerName)
 	}
 	base := strings.TrimRight(p.BaseURL, "/")
 	if strings.HasSuffix(base, "/v1") {
@@ -390,35 +468,127 @@ func fetchProviderModels(ctx context.Context, providerName string, p config.Prov
 	}
 	req, err := http.NewRequestWithContext(c, http.MethodGet, base, nil)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("build models request: %w", err)
 	}
 	req.Header.Set("Accept", "application/json")
-	if p.APIKey != "" {
+	if providerType == "anthropic" {
+		if p.APIKey != "" {
+			req.Header.Set("x-api-key", p.APIKey)
+		}
+		req.Header.Set("anthropic-version", "2023-06-01")
+	} else if p.APIKey != "" {
 		req.Header.Set("Authorization", "Bearer "+p.APIKey)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("fetch models: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil
+		return nil, fmt.Errorf("fetch models: HTTP %d", resp.StatusCode)
 	}
 	var body struct {
-		Data []struct {
-			ID string `json:"id"`
-		} `json:"data"`
+		Data []map[string]any `json:"data"`
 	}
-	if json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&body) != nil {
-		return nil
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&body); err != nil {
+		return nil, fmt.Errorf("decode models response: %w", err)
 	}
-	out := make([]string, 0, len(body.Data))
-	for _, m := range body.Data {
-		if strings.TrimSpace(m.ID) != "" {
-			out = append(out, m.ID)
+	out := make([]fetchedProviderModel, 0, len(body.Data))
+	for _, raw := range body.Data {
+		id := strings.TrimSpace(stringValue(raw["id"]))
+		if id == "" {
+			id = strings.TrimSpace(stringValue(raw["name"]))
+		}
+		if id == "" {
+			continue
+		}
+		out = append(out, fetchedProviderModel{
+			ID:            id,
+			ContextWindow: extractContextWindow(raw),
+		})
+	}
+	return out, nil
+}
+
+func applyDetectedContextWindows(cfg *config.Config, models []fetchedProviderModel) {
+	if cfg == nil || len(models) == 0 {
+		return
+	}
+	for _, m := range models {
+		if strings.TrimSpace(m.ID) == "" || m.ContextWindow <= 0 {
+			continue
+		}
+		if cfg.DetectedContextWindows == nil {
+			cfg.DetectedContextWindows = make(map[string]int)
+		}
+		cfg.DetectedContextWindows[m.ID] = m.ContextWindow
+	}
+}
+
+func extractContextWindow(entry map[string]any) int {
+	if entry == nil {
+		return 0
+	}
+	keys := []string{
+		"context_window", "context_length", "max_context_length",
+		"max_context_tokens", "max_model_len", "max_input_tokens",
+		"input_token_limit", "context_size", "n_ctx",
+	}
+	for _, key := range keys {
+		if v := positiveContextInt(entry[key]); v > 0 {
+			return v
 		}
 	}
-	return out
+	for _, nestedKey := range []string{"top_provider", "limits", "capabilities", "metadata", "model_info", "architecture"} {
+		if nested, ok := entry[nestedKey].(map[string]any); ok {
+			if v := extractContextWindow(nested); v > 0 {
+				return v
+			}
+		}
+	}
+	return 0
+}
+
+func positiveContextInt(v any) int {
+	switch x := v.(type) {
+	case float64:
+		if x > 0 {
+			return int(x)
+		}
+	case int:
+		if x > 0 {
+			return x
+		}
+	case json.Number:
+		if n, err := x.Int64(); err == nil && n > 0 {
+			return int(n)
+		}
+	case string:
+		s := strings.ToLower(strings.TrimSpace(x))
+		if s == "" {
+			return 0
+		}
+		s = strings.NewReplacer(",", "", "_", "", " ", "").Replace(s)
+		mult := 1.0
+		if strings.HasSuffix(s, "k") {
+			mult = 1_000
+			s = strings.TrimSuffix(s, "k")
+		} else if strings.HasSuffix(s, "m") {
+			mult = 1_000_000
+			s = strings.TrimSuffix(s, "m")
+		}
+		if f, err := strconv.ParseFloat(s, 64); err == nil && f > 0 {
+			return int(f * mult)
+		}
+	}
+	return 0
+}
+
+func stringValue(v any) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return ""
 }
 
 func buildModelOptions(cfg config.Config, activeProvider, activeModel string) []tui.ModelOption {
@@ -426,61 +596,16 @@ func buildModelOptions(cfg config.Config, activeProvider, activeModel string) []
 }
 
 func buildModelOptionsWithFetched(cfg config.Config, activeProvider, activeModel string, fetched []string) []tui.ModelOption {
-	modelSet := make(map[string]bool)
-	var models []string
-	addModel := func(m string) {
-		m = strings.TrimSpace(m)
-		if m == "" || modelSet[m] {
-			return
-		}
-		modelSet[m] = true
-		models = append(models, m)
-	}
+	catalogs := make(map[string][]fetchedProviderModel)
 	if len(fetched) > 0 {
-		for _, name := range fetched {
-			addModel(name)
+		models := make([]fetchedProviderModel, 0, len(fetched))
+		for _, id := range fetched {
+			models = append(models, fetchedProviderModel{ID: id})
 		}
-	} else {
-		for name := range cfg.Models {
-			addModel(name)
-		}
+		provider := strings.TrimSpace(activeProvider)
+		catalogs[provider] = models
 	}
-	addModel(activeModel)
-	sort.Strings(models)
-
-	providerSet := make(map[string]bool)
-	var providers []string
-	addProvider := func(p string) {
-		p = strings.TrimSpace(p)
-		if p == "" || providerSet[p] {
-			return
-		}
-		providerSet[p] = true
-		providers = append(providers, p)
-	}
-	addProvider(activeProvider)
-	for name := range cfg.Providers {
-		addProvider(name)
-	}
-	sort.Strings(providers)
-
-	seen := make(map[string]bool)
-	options := make([]tui.ModelOption, 0, len(providers)*len(models))
-	for _, prov := range providers {
-		for _, m := range models {
-			key := prov + "\x00" + m
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
-			options = append(options, tui.ModelOption{
-				Provider: prov,
-				Model:    m,
-				Label:    m,
-			})
-		}
-	}
-	return options
+	return buildModelOptionsFromCatalogs(cfg, activeProvider, activeModel, catalogs)
 }
 
 func buildHeadlessPrompt(instruction string, stdin io.Reader, stdinTTY bool) (string, error) {
@@ -566,50 +691,94 @@ func resolveSession(store *db.Store, opts cliOptions, headless bool, promptText 
 	return db.Session{ID: id, Title: title}, false, nil
 }
 
-func loadSessionState(store *db.Store, sessionID string) ([]provider.Message, []string, int64, error) {
-	records, err := store.Messages(sessionID)
+func loadSessionState(store *db.Store, sessionID string) ([]provider.Message, []string, int64, []string, error) {
+	restored, err := agent.LoadSessionHistory(store, sessionID)
 	if err != nil {
-		return nil, nil, 0, err
+		return nil, nil, 0, nil, err
 	}
-	history := make([]provider.Message, 0, len(records))
-	var maxTurn int64
-	for _, rec := range records {
-		if rec.Turn > maxTurn {
-			maxTurn = rec.Turn
-		}
-		switch provider.Role(rec.Role) {
-		case provider.RoleUser:
-			history = append(history, provider.Message{Role: provider.RoleUser, Content: rec.Content})
-		case provider.RoleAssistant:
-			history = append(history, provider.Message{Role: provider.RoleAssistant, Content: rec.Content})
-		}
-	}
-	pinRecords, err := store.Pins(sessionID)
-	if err != nil {
-		return nil, nil, 0, err
-	}
-	pins := make([]string, 0, len(pinRecords))
-	for _, p := range pinRecords {
-		if text := strings.TrimSpace(p.Content); text != "" {
-			pins = append(pins, text)
-		}
-	}
-	return history, pins, maxTurn, nil
+	return restored.History, restored.Pins, restored.NextTurn, restored.Warnings, nil
 }
 
-func runHeadless(ctx context.Context, ag *agent.Agent, promptText string, stdout, stderr io.Writer) int {
+type headlessJSONDiagnostic struct {
+	Type    string `json:"type"`
+	Kind    string `json:"kind,omitempty"`
+	Summary string `json:"summary,omitempty"`
+	IsError bool   `json:"is_error,omitempty"`
+	Error   string `json:"error,omitempty"`
+}
+
+type headlessJSONResult struct {
+	SessionID      string                   `json:"session_id"`
+	Model          string                   `json:"model"`
+	PermissionMode string                   `json:"permission_mode"`
+	FinalText      string                   `json:"final_text"`
+	Error          string                   `json:"error,omitempty"`
+	Canceled       bool                     `json:"canceled,omitempty"`
+	Usage          provider.Usage           `json:"usage"`
+	Diagnostics    []headlessJSONDiagnostic `json:"diagnostics,omitempty"`
+}
+
+func runHeadless(ctx context.Context, ag *agent.Agent, promptText string, stdout, stderr io.Writer, jsonOutput bool) int {
 	if strings.TrimSpace(promptText) == "" {
 		fmt.Fprintln(stderr, "apollo: no prompt provided; use -p \"instruction\" or pipe input on stdin")
 		return 1
 	}
-	finalText, err := ag.Run(ctx, promptText, nil)
+	var diagnostics []headlessJSONDiagnostic
+	onEvent := func(ev agent.Event) {
+		if !jsonOutput {
+			return
+		}
+		if ev.Type == agent.EventDiagnostic || ev.Type == agent.EventVerify {
+			d := headlessJSONDiagnostic{
+				Type:    string(ev.Type),
+				Kind:    ev.Kind,
+				Summary: ev.Summary,
+				IsError: ev.IsError,
+			}
+			if ev.Err != nil {
+				d.Error = ev.Err.Error()
+			}
+			diagnostics = append(diagnostics, d)
+		}
+	}
+	finalText, err := ag.Run(ctx, promptText, onEvent)
+
+	exitCode := 0
 	if err != nil {
 		if ctx.Err() != nil || errors.Is(err, context.Canceled) {
-			fmt.Fprintln(stderr, "apollo: canceled")
-			return 130
+			exitCode = 130
+		} else {
+			exitCode = 1
 		}
-		fmt.Fprintf(stderr, "apollo: %v\n", err)
-		return 1
+	}
+	if jsonOutput {
+		result := headlessJSONResult{
+			SessionID:      ag.SessionID(),
+			Model:          ag.ActiveModel(),
+			PermissionMode: string(ag.PermissionMode()),
+			FinalText:      strings.TrimRight(finalText, "\n"),
+			Usage:          ag.UsageTotals(),
+			Diagnostics:    diagnostics,
+		}
+		if err != nil {
+			result.Error = err.Error()
+			result.Canceled = ctx.Err() != nil || errors.Is(err, context.Canceled)
+		}
+		enc := json.NewEncoder(stdout)
+		enc.SetEscapeHTML(false)
+		if encErr := enc.Encode(result); encErr != nil {
+			fmt.Fprintf(stderr, "apollo: encode JSON result: %v\n", encErr)
+			return 1
+		}
+		return exitCode
+	}
+	if err != nil {
+		if exitCode == 130 {
+			fmt.Fprintln(stderr, "apollo: canceled")
+		} else {
+			fmt.Fprintf(stderr, "apollo: %v\n", err)
+		}
+		return exitCode
 	}
 	if strings.TrimSpace(finalText) != "" {
 		fmt.Fprintln(stdout, strings.TrimRight(finalText, "\n"))
@@ -660,6 +829,12 @@ func cliApprovalFunc(stderr io.Writer) tools.ApprovalFunc {
 		}
 		defer tty.Close()
 
+		if p := strings.TrimSpace(req.Preview); p != "" {
+			fmt.Fprintf(tty, "\n%s\n", p)
+		}
+		if d := strings.TrimSpace(req.Diff); d != "" {
+			fmt.Fprintf(tty, "\n%s\n", d)
+		}
 		fmt.Fprintf(tty, "\n%s [y/N]: ", summary)
 		type result struct {
 			line string

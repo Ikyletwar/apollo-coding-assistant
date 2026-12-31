@@ -42,13 +42,57 @@ func NewOpenAIProvider(name, baseURL, apiKey string, client *http.Client) *OpenA
 func (p *OpenAIProvider) Name() string   { return p.name }
 func (p *OpenAIProvider) Vendor() Vendor { return VendorOpenAI }
 
-// ChatStream executes a streaming request via /v1/responses (when requested or
-// required by model) or /v1/chat/completions.
+// ChatStream executes a streaming request via /v1/responses (when requested,
+// configured, or required by model) or /v1/chat/completions. Explicit API
+// selection in req.API or the model profile takes precedence and is validated;
+// unsupported API families return UnsupportedCapabilityError.
 func (p *OpenAIProvider) ChatStream(ctx context.Context, req ChatRequest) (<-chan StreamEvent, error) {
-	if req.UseResponsesAPI || shouldUseResponsesEndpoint(req.Model) {
-		return p.streamResponses(ctx, req)
+	if err := validateCommonRequest(p, req); err != nil {
+		return nil, err
 	}
-	return p.streamChatCompletions(ctx, req)
+	api, err := p.resolveAPI(req)
+	if err != nil {
+		return nil, err
+	}
+	switch api {
+	case "responses":
+		return p.streamResponses(ctx, req)
+	default:
+		return p.streamChatCompletions(ctx, req)
+	}
+}
+
+func (p *OpenAIProvider) resolveAPI(req ChatRequest) (string, error) {
+	explicit := strings.TrimSpace(req.API)
+	if explicit == "" {
+		explicit = strings.TrimSpace(req.ThinkingProfile.API)
+	}
+	if explicit != "" {
+		switch strings.ToLower(explicit) {
+		case "responses", "response", "v1/responses", "/responses", "openai-responses", "openai_responses":
+			return "responses", nil
+		case "chat", "chat_completions", "chat-completions", "chatcompletions", "v1/chat/completions", "/chat/completions", "completions":
+			return "chat", nil
+		case "messages", "anthropic", "anthropic-messages", "/messages", "v1/messages":
+			return "", &UnsupportedCapabilityError{
+				Provider:   p.name,
+				Model:      req.Model,
+				Capability: "api",
+				Detail:     fmt.Sprintf("API %q is not supported by the OpenAI-compatible adapter", explicit),
+			}
+		default:
+			return "", &UnsupportedCapabilityError{
+				Provider:   p.name,
+				Model:      req.Model,
+				Capability: "api",
+				Detail:     fmt.Sprintf("unknown OpenAI-compatible API selector %q", explicit),
+			}
+		}
+	}
+	if req.UseResponsesAPI || shouldUseResponsesEndpoint(req.Model) {
+		return "responses", nil
+	}
+	return "chat", nil
 }
 
 func shouldUseResponsesEndpoint(model string) bool {
@@ -172,7 +216,7 @@ func (p *OpenAIProvider) streamChatCompletions(ctx context.Context, req ChatRequ
 		Tools:         wireTools,
 		Stream:        true,
 		StreamOptions: &openAIStreamOpts{IncludeUsage: true},
-		MaxTokens:     req.MaxTokens,
+		MaxTokens:     resolvedMaxTokens(req, 0),
 		Temperature:   req.Temperature,
 	}
 	if thinking.Supported && thinking.Level != ThinkingNone && thinking.ReasoningEffort != "" {
@@ -244,6 +288,8 @@ func (p *OpenAIProvider) readChatCompletionsSSE(ctx context.Context, body io.Rea
 	var toolOrder []int
 	var thinkingBuf strings.Builder
 	stopReason := ""
+	sawDone := false
+	sawFinish := false
 
 	flushThinking := func() {
 		if thinkingBuf.Len() > 0 {
@@ -277,6 +323,7 @@ func (p *OpenAIProvider) readChatCompletionsSSE(ctx context.Context, body io.Rea
 		}
 		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 		if data == "[DONE]" {
+			sawDone = true
 			flushThinking()
 			flushTools()
 			sendEvent(ctx, out, StreamEvent{Type: EventDone, StopReason: stopReason})
@@ -346,16 +393,26 @@ func (p *OpenAIProvider) readChatCompletionsSSE(ctx context.Context, body io.Rea
 			}
 			if choice.FinishReason != "" {
 				stopReason = choice.FinishReason
+				sawFinish = true
 			}
 		}
 	}
 
 	if err := scanner.Err(); err != nil && ctx.Err() == nil {
+		flushThinking()
+		flushTools()
 		sendEvent(ctx, out, StreamEvent{Type: EventError, Err: fmt.Errorf("read openai stream: %w", err)})
+		return
+	}
+	if ctx.Err() != nil {
 		return
 	}
 	flushThinking()
 	flushTools()
+	if !sawDone && !sawFinish {
+		sendEvent(ctx, out, StreamEvent{Type: EventError, Err: fmt.Errorf("openai stream ended before completion: %w", io.ErrUnexpectedEOF)})
+		return
+	}
 	sendEvent(ctx, out, StreamEvent{Type: EventDone, StopReason: stopReason})
 }
 
@@ -431,7 +488,7 @@ func (p *OpenAIProvider) streamResponses(ctx context.Context, req ChatRequest) (
 		Input:        inputItems,
 		Tools:        tools,
 		Stream:       true,
-		MaxTokens:    req.MaxTokens,
+		MaxTokens:    resolvedMaxTokens(req, 0),
 	}
 	if thinking.Supported && thinking.Level != ThinkingNone && thinking.ReasoningEffort != "" {
 		wire.Reasoning = map[string]any{
@@ -482,6 +539,7 @@ func (p *OpenAIProvider) readResponsesSSE(ctx context.Context, body io.ReadClose
 			sendEvent(ctx, out, StreamEvent{Type: EventThinkingDone, ThinkingBlock: &tb})
 		}
 	}
+	sawCompleted := false
 
 	for scanner.Scan() {
 		if ctx.Err() != nil {
@@ -493,6 +551,7 @@ func (p *OpenAIProvider) readResponsesSSE(ctx context.Context, body io.ReadClose
 		}
 		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 		if data == "[DONE]" {
+			sawCompleted = true
 			flushThinking()
 			sendEvent(ctx, out, StreamEvent{Type: EventDone, StopReason: "completed"})
 			return
@@ -529,6 +588,7 @@ func (p *OpenAIProvider) readResponsesSSE(ctx context.Context, body io.ReadClose
 				sendEvent(ctx, out, StreamEvent{Type: EventToolCall, ToolCall: &tc})
 			}
 		case "response.completed":
+			sawCompleted = true
 			flushThinking()
 			if respObj, _ := ev["response"].(map[string]any); respObj != nil {
 				if usageMap, _ := respObj["usage"].(map[string]any); usageMap != nil {
@@ -553,21 +613,52 @@ func (p *OpenAIProvider) readResponsesSSE(ctx context.Context, body io.ReadClose
 			}
 			sendEvent(ctx, out, StreamEvent{Type: EventDone, StopReason: "completed"})
 			return
-		case "error":
+		case "response.incomplete":
+			sawCompleted = true
+			flushThinking()
+			stop := "incomplete"
+			if respObj, _ := ev["response"].(map[string]any); respObj != nil {
+				if details, _ := respObj["incomplete_details"].(map[string]any); details != nil {
+					if reason, _ := details["reason"].(string); reason != "" {
+						stop = reason
+					}
+				}
+			}
+			sendEvent(ctx, out, StreamEvent{Type: EventDone, StopReason: stop})
+			return
+		case "response.failed", "error":
 			msg, _ := ev["message"].(string)
+			if msg == "" {
+				if respObj, _ := ev["response"].(map[string]any); respObj != nil {
+					if errObj, _ := respObj["error"].(map[string]any); errObj != nil {
+						if m, _ := errObj["message"].(string); m != "" {
+							msg = m
+						}
+					}
+				}
+			}
 			if msg == "" {
 				msg = "upstream responses error"
 			}
+			flushThinking()
 			sendEvent(ctx, out, StreamEvent{Type: EventError, Err: fmt.Errorf("%s", msg)})
 			return
 		}
 	}
 
 	if err := scanner.Err(); err != nil && ctx.Err() == nil {
+		flushThinking()
 		sendEvent(ctx, out, StreamEvent{Type: EventError, Err: fmt.Errorf("read responses stream: %w", err)})
 		return
 	}
+	if ctx.Err() != nil {
+		return
+	}
 	flushThinking()
+	if !sawCompleted {
+		sendEvent(ctx, out, StreamEvent{Type: EventError, Err: fmt.Errorf("responses stream ended before completion: %w", io.ErrUnexpectedEOF)})
+		return
+	}
 	sendEvent(ctx, out, StreamEvent{Type: EventDone, StopReason: "completed"})
 }
 

@@ -391,6 +391,8 @@ func (approvalProbeTool) Execute(ctx context.Context, sess *tools.SessionContext
 		Mode:     sess.Mode,
 		ToolName: "needs_approval",
 		Summary:  "Approve approval probe?",
+		Preview:  "Approval probe preview line",
+		Diff:     "--- a/probe.txt\n+++ b/probe.txt\n-old\n+new\n",
 	})
 	if err != nil {
 		return tools.ExecResult{IsError: true, Output: err.Error()}, nil
@@ -445,6 +447,10 @@ func TestApprovalRequestsRouteThroughTUIPicker(t *testing.T) {
 			if _, ok := msg.(ApprovalRequestMsg); ok {
 				if m.ActivePicker() != PickerApproval {
 					t.Fatalf("expected PickerApproval for tool request, got %s", m.ActivePicker())
+				}
+				view := m.View()
+				if !strings.Contains(view, "Approval probe preview line") || !strings.Contains(view, "+new") {
+					t.Fatalf("approval modal did not render preview/diff:\n%s", view)
 				}
 				sendKey(m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
 				approved = true

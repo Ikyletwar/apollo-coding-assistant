@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/apollo-cli/apollo/internal/mcp"
 	"github.com/apollo-cli/apollo/internal/prompt"
@@ -30,11 +31,12 @@ func NewLoadSkillTool(globalDir, projectRoot string) *LoadSkillTool {
 func (t *LoadSkillTool) Spec() provider.ToolSpec {
 	return provider.ToolSpec{
 		Name:        "load_skill",
-		Description: "Load the complete instructions of a named skill (SKILL.md) on demand when a task matches its description.",
+		Description: "Load the instructions of a named skill (SKILL.md) on demand when a task matches its description. Optionally pass resource to load one listed skill resource file with a bounded, traversal-safe read.",
 		Parameters: json.RawMessage(`{
 			"type": "object",
 			"properties": {
-				"name": {"type": "string", "description": "Exact skill name from the Available Skills list"}
+				"name": {"type": "string", "description": "Exact skill name from the Available Skills list"},
+				"resource": {"type": "string", "description": "Optional relative resource path listed by the skill (for example references/guide.md)"}
 			},
 			"required": ["name"]
 		}`),
@@ -42,10 +44,13 @@ func (t *LoadSkillTool) Spec() provider.ToolSpec {
 }
 
 type loadSkillArgs struct {
-	Name string `json:"name"`
+	Name     string `json:"name"`
+	Resource string `json:"resource"`
 }
 
-func (t *LoadSkillTool) Execute(_ context.Context, _ *SessionContext, args json.RawMessage) (ExecResult, error) {
+const maxLoadedSkillOutputBytes = 72 * 1024
+
+func (t *LoadSkillTool) Execute(ctx context.Context, _ *SessionContext, args json.RawMessage) (ExecResult, error) {
 	var in loadSkillArgs
 	if err := json.Unmarshal(args, &in); err != nil {
 		return ExecResult{IsError: true, Output: fmt.Sprintf("invalid arguments for load_skill: %v", err)}, nil
@@ -54,17 +59,52 @@ func (t *LoadSkillTool) Execute(_ context.Context, _ *SessionContext, args json.
 	if name == "" {
 		return ExecResult{IsError: true, Output: "skill name must not be empty"}, nil
 	}
+	if ctx != nil && ctx.Err() != nil {
+		return ExecResult{IsError: true, Output: ctx.Err().Error()}, nil
+	}
+
+	if resource := strings.TrimSpace(in.Resource); resource != "" {
+		content, _, err := prompt.LoadSkillResource(t.globalDir, t.projectRoot, name, resource, prompt.MaxSkillResourceBytes)
+		if err != nil {
+			return ExecResult{IsError: true, Output: err.Error()}, nil
+		}
+		out := fmt.Sprintf("# Skill Resource: %s / %s\n\n%s", name, resource, strings.TrimSpace(content))
+		out = boundSkillToolOutput(out)
+		return ExecResult{
+			Output:  out,
+			Summary: fmt.Sprintf("Loaded skill resource %q from %q", resource, name),
+		}, nil
+	}
 
 	sk, err := prompt.LoadSkill(t.globalDir, t.projectRoot, name)
 	if err != nil {
 		return ExecResult{IsError: true, Output: err.Error()}, nil
 	}
 
-	out := fmt.Sprintf("# Skill: %s (%s)\n\n%s", sk.Name, sk.Scope, strings.TrimSpace(sk.Body))
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "# Skill: %s (%s)\n\n%s", sk.Name, sk.Scope, strings.TrimSpace(sk.Body))
+	if len(sk.Resources) > 0 {
+		sb.WriteString("\n\n## Skill Resources (load with load_skill resource=...)\n")
+		for _, r := range sk.Resources {
+			fmt.Fprintf(&sb, "- %s (%d bytes)\n", r.Path, r.Size)
+		}
+	}
+	out := boundSkillToolOutput(sb.String())
 	return ExecResult{
 		Output:  out,
 		Summary: fmt.Sprintf("Loaded skill %q (%s)", sk.Name, sk.Scope),
 	}, nil
+}
+
+func boundSkillToolOutput(out string) string {
+	if len(out) <= maxLoadedSkillOutputBytes {
+		return out
+	}
+	cut := out[:maxLoadedSkillOutputBytes]
+	for len(cut) > 0 && !utf8.ValidString(cut) {
+		cut = cut[:len(cut)-1]
+	}
+	return cut + "\n\n[... skill output truncated to fit tool output budget ...]"
 }
 
 // Registry stores named tools safely for lookup and schema export.
@@ -120,6 +160,44 @@ func (r *Registry) Specs() []provider.ToolSpec {
 		}
 	}
 	return out
+}
+
+// SetSubagentPrompt updates the inherited system prompt used by the task tool
+// when it is registered in this registry.
+func (r *Registry) SetSubagentPrompt(prefix, suffix string) {
+	if r == nil {
+		return
+	}
+	if t, ok := r.Get("task"); ok {
+		if taskTool, ok := t.(*TaskTool); ok {
+			taskTool.SetInheritedSystemPrompt(prefix, suffix)
+		}
+	}
+}
+
+// SetSubagentMaxIterations updates the iteration cap for the registered task tool.
+func (r *Registry) SetSubagentMaxIterations(n int) {
+	if r == nil {
+		return
+	}
+	if t, ok := r.Get("task"); ok {
+		if taskTool, ok := t.(*TaskTool); ok {
+			taskTool.SetMaxIterations(n)
+		}
+	}
+}
+
+// SetSubagentModels updates the default/subagent model IDs on the registered
+// task tool so model switching stays consistent across parent and children.
+func (r *Registry) SetSubagentModels(defaultModel, subagentModel string) {
+	if r == nil {
+		return
+	}
+	if t, ok := r.Get("task"); ok {
+		if taskTool, ok := t.(*TaskTool); ok {
+			taskTool.SetModels(defaultModel, subagentModel)
+		}
+	}
 }
 
 // NewDefaultPhase4Registry builds a Registry pre-populated with read_file,

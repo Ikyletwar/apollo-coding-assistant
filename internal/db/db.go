@@ -22,7 +22,20 @@ type Message struct {
 	Turn      int64
 	Role      string
 	Content   string
+	Metadata  string
 	CreatedAt string
+}
+
+// CompactionState stores the latest persisted compaction checkpoint so a
+// resumed session restores the compacted conversation instead of replaying
+// pre-compaction history. ThroughMessageID marks the last DB message included
+// in MessagesJSON; later messages are appended on load.
+type CompactionState struct {
+	SessionID        string
+	Summary          string
+	ThroughMessageID int64
+	MessagesJSON     string
+	UpdatedAt        string
 }
 type Pin struct {
 	ID        int64
@@ -54,17 +67,49 @@ func Open(path string) (*Store, error) {
 	const schema = `PRAGMA foreign_keys = ON;
  PRAGMA busy_timeout = 5000;
  CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY NOT NULL, title TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));
- CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, turn INTEGER NOT NULL CHECK(turn >= 0), role TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));
+ CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, turn INTEGER NOT NULL CHECK(turn >= 0), role TEXT NOT NULL, content TEXT NOT NULL, metadata TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));
  CREATE INDEX IF NOT EXISTS messages_session ON messages(session_id,id);
  CREATE TABLE IF NOT EXISTS pins (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, content TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));
  CREATE INDEX IF NOT EXISTS pins_session ON pins(session_id,id);
- CREATE TABLE IF NOT EXISTS file_snapshots (session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, turn INTEGER NOT NULL CHECK(turn >= 0), path TEXT NOT NULL, file_exists INTEGER NOT NULL CHECK(file_exists IN (0,1)), mode INTEGER NOT NULL, content BLOB NOT NULL, PRIMARY KEY(session_id,turn,path));`
+ CREATE TABLE IF NOT EXISTS file_snapshots (session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, turn INTEGER NOT NULL CHECK(turn >= 0), path TEXT NOT NULL, file_exists INTEGER NOT NULL CHECK(file_exists IN (0,1)), mode INTEGER NOT NULL, content BLOB NOT NULL, PRIMARY KEY(session_id,turn,path));
+ CREATE TABLE IF NOT EXISTS session_state (session_id TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, compacted_summary TEXT NOT NULL DEFAULT '', through_message_id INTEGER NOT NULL DEFAULT 0, compacted_messages TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));`
 	if _, err = d.Exec(schema); err != nil {
 		d.Close()
 		return nil, fmt.Errorf("initialize database: %w", err)
 	}
+	// Additive, idempotent migration for databases created before structured
+	// message metadata existed.
+	if err = ensureColumn(d, "messages", "metadata", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		d.Close()
+		return nil, fmt.Errorf("migrate messages metadata: %w", err)
+	}
 	return &Store{db: d}, nil
 }
+func ensureColumn(d *sql.DB, table, column, definition string) error {
+	rows, err := d.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt any
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			return err
+		}
+		if name == column {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	_, err = d.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + column + ` ` + definition)
+	return err
+}
+
 func (s *Store) Close() error { return s.db.Close() }
 func (s *Store) CreateSession(id, title string) error {
 	_, err := s.db.Exec(`INSERT INTO sessions(id,title) VALUES (?,?)`, id, title)
@@ -91,19 +136,92 @@ func (s *Store) ListSessions() ([]Session, error) {
 	}
 	return out, rows.Err()
 }
+
+// UpdateSessionTitle changes a session's display title.
+func (s *Store) UpdateSessionTitle(id, title string) error {
+	res, err := s.db.Exec(`UPDATE sessions SET title=? WHERE id=?`, title, id)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
+// DeleteSession removes a session and all of its owned rows atomically. The
+// explicit child deletes keep cleanup reliable even if a connection was opened
+// without foreign-key enforcement.
 func (s *Store) DeleteSession(id string) error {
-	_, err := s.db.Exec(`DELETE FROM sessions WHERE id=?`, id)
-	return err
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, query := range []string{
+		`DELETE FROM session_state WHERE session_id=?`,
+		`DELETE FROM file_snapshots WHERE session_id=?`,
+		`DELETE FROM pins WHERE session_id=?`,
+		`DELETE FROM messages WHERE session_id=?`,
+		`DELETE FROM sessions WHERE id=?`,
+	} {
+		if _, err := tx.Exec(query, id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// DeleteAllSessions removes every session and its owned rows atomically,
+// returning the number of deleted sessions.
+func (s *Store) DeleteAllSessions() (int64, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, query := range []string{
+		`DELETE FROM session_state`,
+		`DELETE FROM file_snapshots`,
+		`DELETE FROM pins`,
+		`DELETE FROM messages`,
+	} {
+		if _, err := tx.Exec(query); err != nil {
+			return 0, err
+		}
+	}
+	res, err := tx.Exec(`DELETE FROM sessions`)
+	if err != nil {
+		return 0, err
+	}
+	count, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return count, nil
 }
 func (s *Store) AddMessage(sessionID string, turn int64, role, content string) (int64, error) {
-	r, err := s.db.Exec(`INSERT INTO messages(session_id,turn,role,content) VALUES (?,?,?,?)`, sessionID, turn, role, content)
+	return s.AddStructuredMessage(sessionID, turn, role, content, "")
+}
+
+// AddStructuredMessage persists a message plus optional JSON metadata (for
+// example a serialized provider.Message carrying tool calls/results).
+func (s *Store) AddStructuredMessage(sessionID string, turn int64, role, content, metadata string) (int64, error) {
+	r, err := s.db.Exec(`INSERT INTO messages(session_id,turn,role,content,metadata) VALUES (?,?,?,?,?)`, sessionID, turn, role, content, metadata)
 	if err != nil {
 		return 0, err
 	}
 	return r.LastInsertId()
 }
 func (s *Store) Messages(sessionID string) ([]Message, error) {
-	rows, err := s.db.Query(`SELECT id,session_id,turn,role,content,created_at FROM messages WHERE session_id=? ORDER BY id`, sessionID)
+	rows, err := s.db.Query(`SELECT id,session_id,turn,role,content,metadata,created_at FROM messages WHERE session_id=? ORDER BY id`, sessionID)
 	if err != nil {
 		return nil, err
 	}
@@ -111,12 +229,50 @@ func (s *Store) Messages(sessionID string) ([]Message, error) {
 	var out []Message
 	for rows.Next() {
 		var v Message
-		if err = rows.Scan(&v.ID, &v.SessionID, &v.Turn, &v.Role, &v.Content, &v.CreatedAt); err != nil {
+		var metadata sql.NullString
+		if err = rows.Scan(&v.ID, &v.SessionID, &v.Turn, &v.Role, &v.Content, &metadata, &v.CreatedAt); err != nil {
 			return nil, err
 		}
+		v.Metadata = metadata.String
 		out = append(out, v)
 	}
 	return out, rows.Err()
+}
+
+// SessionMessageCount returns the number of persisted transcript rows for a
+// session (including tool summary rows).
+func (s *Store) SessionMessageCount(sessionID string) (int, error) {
+	var count int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE session_id=?`, sessionID).Scan(&count)
+	return count, err
+}
+
+// MaxMessageID returns the highest message ID for a session (0 if empty).
+func (s *Store) MaxMessageID(sessionID string) (int64, error) {
+	var id sql.NullInt64
+	err := s.db.QueryRow(`SELECT MAX(id) FROM messages WHERE session_id=?`, sessionID).Scan(&id)
+	if err != nil {
+		return 0, err
+	}
+	return id.Int64, nil
+}
+
+// SaveCompaction upserts the latest compaction checkpoint for a session.
+func (s *Store) SaveCompaction(state CompactionState) error {
+	_, err := s.db.Exec(`INSERT INTO session_state(session_id,compacted_summary,through_message_id,compacted_messages,updated_at)
+ VALUES (?,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+ ON CONFLICT(session_id) DO UPDATE SET compacted_summary=excluded.compacted_summary, through_message_id=excluded.through_message_id, compacted_messages=excluded.compacted_messages, updated_at=excluded.updated_at`,
+		state.SessionID, state.Summary, state.ThroughMessageID, state.MessagesJSON)
+	return err
+}
+
+// LoadCompaction returns the persisted compaction checkpoint for a session.
+// It returns sql.ErrNoRows when the session has never been compacted.
+func (s *Store) LoadCompaction(sessionID string) (CompactionState, error) {
+	var st CompactionState
+	err := s.db.QueryRow(`SELECT session_id,compacted_summary,through_message_id,compacted_messages,updated_at FROM session_state WHERE session_id=?`, sessionID).
+		Scan(&st.SessionID, &st.Summary, &st.ThroughMessageID, &st.MessagesJSON, &st.UpdatedAt)
+	return st, err
 }
 func (s *Store) AddPin(sessionID, content string) (int64, error) {
 	r, err := s.db.Exec(`INSERT INTO pins(session_id,content) VALUES (?,?)`, sessionID, content)

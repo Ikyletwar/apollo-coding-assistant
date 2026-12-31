@@ -66,7 +66,28 @@ func (t *EditFileTool) Execute(ctx context.Context, sess *SessionContext, args j
 	if err != nil {
 		return ExecResult{IsError: true, Output: err.Error()}, nil
 	}
-	if err := t.boundary.AuthorizeWrite(ctx, sess, "edit_file", canonical, relSlash, inside); err != nil {
+	preview := fmt.Sprintf("Edit %s: replace %d chars with %d chars", relSlash, len(in.OldString), len(in.NewString))
+	diffPreview := ""
+	if inside || sess.getMode() == ModeAdmin {
+		oldPreview := ""
+		if info, statErr := os.Stat(canonical); statErr == nil && !info.IsDir() && info.Size() <= 2*1024*1024 {
+			if raw, readErr := os.ReadFile(canonical); readErr == nil {
+				oldPreview = string(bytes.ReplaceAll(raw, []byte("\r\n"), []byte("\n")))
+			}
+		}
+		needle := strings.ReplaceAll(in.OldString, "\r\n", "\n")
+		replacement := strings.ReplaceAll(in.NewString, "\r\n", "\n")
+		if oldPreview != "" && strings.Contains(oldPreview, needle) {
+			diffText, added, removed := buildUnifiedDiff(relSlash, oldPreview, strings.Replace(oldPreview, needle, replacement, 1))
+			diffPreview = boundApprovalPreview(diffText)
+			preview = fmt.Sprintf("Edit %s (+%d -%d)", relSlash, added, removed)
+		} else if oldPreview == "" {
+			preview = fmt.Sprintf("Edit %s: replace %d chars with %d chars", relSlash, len(needle), len(replacement))
+		}
+	} else {
+		preview = fmt.Sprintf("Edit %s [OUTSIDE PROJECT ROOT]: replace %d chars with %d chars", canonical, len(in.OldString), len(in.NewString))
+	}
+	if err := t.boundary.AuthorizeWritePreview(ctx, sess, "edit_file", canonical, relSlash, inside, preview, diffPreview); err != nil {
 		return ExecResult{IsError: true, Output: err.Error()}, nil
 	}
 
@@ -132,6 +153,7 @@ func (t *EditFileTool) Execute(ctx context.Context, sess *SessionContext, args j
 		Output:      output,
 		Summary:     summary,
 		Diff:        diffText,
+		Mutated:     true,
 		MutatedPath: canonical,
 	}, nil
 }

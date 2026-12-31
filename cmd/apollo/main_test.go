@@ -373,7 +373,7 @@ func TestBuildModelOptionsSortedAndIncludesActive(t *testing.T) {
 	cfg.Models["cached-model"] = config.ThinkingProfile{}
 
 	options := buildModelOptionsWithFetched(cfg, "tokenrouter", "active-model", []string{"remote-model", "remote-model"})
-	want := []string{"active-model", "remote-model"}
+	want := []string{"active-model", "cached-model", "remote-model", "stale-model"}
 	if len(options) != len(want) {
 		t.Fatalf("expected %d live model options, got %d: %+v", len(want), len(options), options)
 	}
@@ -480,5 +480,146 @@ func TestProviderBackedCompactionAndSubagentAdapters(t *testing.T) {
 	fp.mu.Unlock()
 	if subReq.Model != "sub-model" || subReq.SystemPrefix != "sub sys" || len(subReq.Tools) != 1 {
 		t.Fatalf("unexpected subagent request: %+v", subReq)
+	}
+}
+
+func TestHeadlessJSONOutputAndPermissionModes(t *testing.T) {
+	srv := newMockProviderServer(t, "JSON reply")
+	configHome := setupTestConfig(t, srv.server.URL)
+
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{"--json", "--mode", "plan", "-p", "hello"}, strings.NewReader(""), false, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("exit code %d stderr=%q", code, stderr.String())
+	}
+	var result headlessJSONResult
+	if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
+		t.Fatalf("invalid JSON output %q: %v", stdout.String(), err)
+	}
+	if result.SessionID == "" || result.Model != "mock-model" || result.PermissionMode != "plan" || result.FinalText != "JSON reply" {
+		t.Fatalf("unexpected JSON result: %+v", result)
+	}
+	if result.Error != "" || result.Canceled {
+		t.Fatalf("unexpected JSON error state: %+v", result)
+	}
+	if result.Usage.InputTokens != 12 || result.Usage.OutputTokens != 3 {
+		t.Fatalf("usage not reported: %+v", result.Usage)
+	}
+
+	// Config-level permission_mode is honored when no CLI override is supplied.
+	cfgPath := filepath.Join(configHome, "apollo", "config.json")
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated := strings.Replace(string(raw), `"provider": "mock",`, `"provider": "mock",
+  "permission_mode": "yolo",`, 1)
+	if err := os.WriteFile(cfgPath, []byte(updated), 0600); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = run(context.Background(), []string{"--json", "-p", "hello again"}, strings.NewReader(""), false, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("exit code %d stderr=%q", code, stderr.String())
+	}
+	result = headlessJSONResult{}
+	if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
+		t.Fatalf("invalid JSON output %q: %v", stdout.String(), err)
+	}
+	if result.PermissionMode != "yolo" {
+		t.Fatalf("config permission mode not applied: %+v", result)
+	}
+
+	// CLI override wins over config.
+	stdout.Reset()
+	stderr.Reset()
+	code = run(context.Background(), []string{"--json", "--mode", "admin", "-p", "override"}, strings.NewReader(""), false, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("override exit code %d stderr=%q", code, stderr.String())
+	}
+	result = headlessJSONResult{}
+	_ = json.Unmarshal(stdout.Bytes(), &result)
+	if result.PermissionMode != "admin" {
+		t.Fatalf("CLI mode did not override config: %+v", result)
+	}
+
+	// Invalid CLI mode is a usage error (exit 2) with no provider call.
+	stdout.Reset()
+	stderr.Reset()
+	code = run(context.Background(), []string{"--mode", "bogus", "-p", "hi"}, strings.NewReader(""), false, &stdout, &stderr)
+	if code != 2 || !strings.Contains(stderr.String(), "invalid --mode") {
+		t.Fatalf("expected usage error for invalid --mode, code=%d stderr=%q", code, stderr.String())
+	}
+
+	// Invalid config permission_mode is reported explicitly (exit 1).
+	bad := strings.Replace(updated, `"permission_mode": "yolo"`, `"permission_mode": "not-a-mode"`, 1)
+	if err := os.WriteFile(cfgPath, []byte(bad), 0600); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = run(context.Background(), []string{"-p", "hi"}, strings.NewReader(""), false, &stdout, &stderr)
+	if code != 1 || !strings.Contains(stderr.String(), "invalid permission_mode") {
+		t.Fatalf("expected config permission error, code=%d stderr=%q", code, stderr.String())
+	}
+}
+
+func TestHeadlessJSONReportsProviderErrors(t *testing.T) {
+	badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"bad request"}`))
+	}))
+	defer badSrv.Close()
+	_ = setupTestConfig(t, badSrv.URL)
+
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{"--json", "-p", "hello"}, strings.NewReader(""), false, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("expected exit 1, got %d stderr=%q", code, stderr.String())
+	}
+	var result headlessJSONResult
+	if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
+		t.Fatalf("expected JSON error result, stdout=%q err=%v", stdout.String(), err)
+	}
+	if result.Error == "" || result.SessionID == "" || result.FinalText != "" {
+		t.Fatalf("unexpected JSON error result: %+v", result)
+	}
+}
+
+func TestFetchProviderModelDetailsExtractsContextWindowMetadata(t *testing.T) {
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+		_, _ = w.Write([]byte(`{"data":[
+			{"id":"direct","context_length":200000},
+			{"id":"nested","top_provider":{"context_length":1000000}},
+			{"id":"string-context","max_model_len":"128k"},
+			{"id":"none"}
+		]}`))
+	}))
+	defer s.Close()
+	infos := fetchProviderModelDetails(context.Background(), "", config.Provider{BaseURL: s.URL + "/v1"})
+	if len(infos) != 4 {
+		t.Fatalf("got %d models: %+v", len(infos), infos)
+	}
+	byID := make(map[string]int, len(infos))
+	for _, m := range infos {
+		byID[m.ID] = m.ContextWindow
+	}
+	want := map[string]int{"direct": 200000, "nested": 1000000, "string-context": 128000, "none": 0}
+	for id, window := range want {
+		if byID[id] != window {
+			t.Errorf("model %q context window = %d, want %d", id, byID[id], window)
+		}
+	}
+	cfg := config.Default()
+	applyDetectedContextWindows(&cfg, infos)
+	if cfg.EffectiveContextWindow("direct", 0) != 200000 {
+		t.Fatalf("detected context window not applied: %+v", cfg.DetectedContextWindows)
+	}
+	if cfg.EffectiveContextWindow("missing", 0) != 128000 {
+		t.Fatalf("missing model should fall back to 128000")
 	}
 }
