@@ -1926,7 +1926,7 @@ func (m *Model) renderEmptyState() string {
 		m.styles.EmptyKey.Render("Ctrl+P models") +
 		m.styles.EmptyHint.Render("   ·   ") +
 		m.styles.EmptyKey.Render("Shift+Tab mode")
-	return "\n" + mark + "\n" + subtitle + "\n\n" + m.styles.EmptyHint.Render("Type a message to begin  ·  ") + hints
+	return "\n" + mark + "\n" + subtitle + "\n\n" + m.styles.EmptyHint.Render("YOUR WORKSPACE  /  READY TO BUILD") + "\n" + m.styles.EmptyHint.Render("Type a message to begin  ·  ") + hints
 }
 
 func (m *Model) hasRunningBlock() bool {
@@ -2098,6 +2098,15 @@ func (m *Model) renderHeader() string {
 	statusStyle := m.styles.HeaderReady
 	if m.agentRunning {
 		statusText = "◌ Working"
+		active := 0
+		for _, block := range m.blocks {
+			if block.Kind == BlockTool && block.Running {
+				active++
+			}
+		}
+		if active > 0 {
+			statusText = fmt.Sprintf("◌ Working · %d tools", active)
+		}
 		statusStyle = m.styles.HeaderBusy
 	}
 	status := statusStyle.Render(statusText)

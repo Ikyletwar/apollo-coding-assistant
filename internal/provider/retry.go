@@ -56,6 +56,7 @@ func IsRetryable(err error) bool {
 		case http.StatusTooManyRequests, // 429
 			http.StatusBadGateway,         // 502
 			http.StatusServiceUnavailable, // 503
+			http.StatusGatewayTimeout,     // 504
 			529:                           // Anthropic Overloaded
 			return true
 		default:

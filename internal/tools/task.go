@@ -63,6 +63,7 @@ type TaskToolConfig struct {
 	DefaultModel          string
 	SubagentModel         string
 	MaxIterations         int
+	MaxParallelToolCalls  int
 	InheritedSystemPrefix string
 	InheritedSystemSuffix string
 }
@@ -75,6 +76,7 @@ type TaskTool struct {
 	defaultModel          string
 	subagentModel         string
 	maxIterations         int
+	maxParallelToolCalls  int
 	mu                    sync.RWMutex
 	inheritedSystemPrefix string
 	inheritedSystemSuffix string
@@ -92,6 +94,7 @@ func NewTaskTool(cfg TaskToolConfig) *TaskTool {
 		defaultModel:          strings.TrimSpace(cfg.DefaultModel),
 		subagentModel:         strings.TrimSpace(cfg.SubagentModel),
 		maxIterations:         maxIter,
+		maxParallelToolCalls:  NormalizeMaxParallelToolCalls(cfg.MaxParallelToolCalls),
 		inheritedSystemPrefix: strings.TrimSpace(cfg.InheritedSystemPrefix),
 		inheritedSystemSuffix: strings.TrimSpace(cfg.InheritedSystemSuffix),
 	}
@@ -377,51 +380,22 @@ func (t *TaskTool) executeToolCallsParallel(
 	allowedMap map[string]Tool,
 ) []provider.ToolResult {
 	results := make([]provider.ToolResult, len(calls))
-	var wg sync.WaitGroup
-
-	for i, tc := range calls {
-		wg.Add(1)
-		go func(idx int, call provider.ToolCall) {
-			defer wg.Done()
-			if call.Name == "task" {
-				results[idx] = provider.ToolResult{
-					ToolCallID: call.ID,
-					Name:       call.Name,
-					Content:    "nested task calls are forbidden",
-					IsError:    true,
-				}
-				return
-			}
-			toolImpl, ok := allowedMap[call.Name]
-			if !ok {
-				results[idx] = provider.ToolResult{
-					ToolCallID: call.ID,
-					Name:       call.Name,
-					Content:    fmt.Sprintf("tool %q is not available in this sub-agent mode", call.Name),
-					IsError:    true,
-				}
-				return
-			}
-			res, err := toolImpl.Execute(ctx, childSess, call.Arguments)
-			if err != nil {
-				results[idx] = provider.ToolResult{
-					ToolCallID: call.ID,
-					Name:       call.Name,
-					Content:    fmt.Sprintf("tool error: %v", err),
-					IsError:    true,
-				}
-				return
-			}
-			results[idx] = provider.ToolResult{
-				ToolCallID: call.ID,
-				Name:       call.Name,
-				Content:    res.Output,
-				IsError:    res.IsError,
-			}
-		}(i, tc)
+	t.mu.RLock()
+	limit := t.maxParallelToolCalls
+	t.mu.RUnlock()
+	outcomes := ExecuteToolCallsParallel(ctx, calls, limit, func(ctx context.Context, call provider.ToolCall) (ExecResult, error) {
+		if call.Name == "task" {
+			return ExecResult{IsError: true, Output: "nested task calls are forbidden"}, nil
+		}
+		toolImpl, ok := allowedMap[call.Name]
+		if !ok {
+			return ExecResult{IsError: true, Output: fmt.Sprintf("tool %q is not available in this sub-agent mode", call.Name)}, nil
+		}
+		return toolImpl.Execute(ctx, childSess, call.Arguments)
+	}, ParallelHooks{})
+	for i, outcome := range outcomes {
+		results[i] = provider.ToolResult{ToolCallID: outcome.Call.ID, Name: outcome.Call.Name, Content: outcome.ExecResult.Output, IsError: outcome.ExecResult.IsError}
 	}
-
-	wg.Wait()
 	return results
 }
 

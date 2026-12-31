@@ -1051,86 +1051,34 @@ func (a *Agent) executeToolCallsParallel(
 	calls []provider.ToolCall,
 	emit func(Event),
 ) ([]provider.ToolResult, bool) {
-	results := make([]provider.ToolResult, len(calls))
-	var mutatedMu sync.Mutex
+	outcomes := tools.ExecuteToolCallsParallel(ctx, calls, a.cfg.AppConfig.MaxParallelToolCalls, func(ctx context.Context, call provider.ToolCall) (tools.ExecResult, error) {
+		if a.cfg.Registry == nil {
+			return tools.ExecResult{IsError: true, Output: "tool registry is not configured"}, nil
+		}
+		impl, ok := a.cfg.Registry.Get(call.Name)
+		if !ok {
+			return tools.ExecResult{IsError: true, Output: fmt.Sprintf("unknown tool %q", call.Name)}, nil
+		}
+		args := call.Arguments
+		if len(args) == 0 {
+			args = json.RawMessage(`{}`)
+		}
+		return impl.Execute(ctx, sess, args)
+	}, tools.ParallelHooks{
+		OnStart: func(_ int, call provider.ToolCall) { emit(Event{Type: EventToolStart, ToolCall: &call}) },
+		OnEnd: func(_ int, call provider.ToolCall, result tools.ExecResult) {
+			emit(Event{Type: EventToolEnd, ToolCall: &call, Result: &result})
+		},
+	})
+	results := make([]provider.ToolResult, len(outcomes))
 	mutated := false
-	markMutated := func(call provider.ToolCall, res tools.ExecResult) {
-		if res.IsError {
-			return
-		}
+	for i, outcome := range outcomes {
+		res := outcome.ExecResult
+		results[i] = provider.ToolResult{ToolCallID: outcome.Call.ID, Name: outcome.Call.Name, Content: res.Output, IsError: res.IsError}
 		if res.Mutated || strings.TrimSpace(res.MutatedPath) != "" {
-			mutatedMu.Lock()
 			mutated = true
-			mutatedMu.Unlock()
 		}
 	}
-	var wg sync.WaitGroup
-
-	for i, tc := range calls {
-		wg.Add(1)
-		go func(idx int, call provider.ToolCall) {
-			defer wg.Done()
-			emit(Event{Type: EventToolStart, ToolCall: &call})
-
-			if ctx.Err() != nil {
-				res := tools.ExecResult{IsError: true, Output: ctx.Err().Error()}
-				results[idx] = provider.ToolResult{
-					ToolCallID: call.ID,
-					Name:       call.Name,
-					Content:    res.Output,
-					IsError:    true,
-				}
-				emit(Event{Type: EventToolEnd, ToolCall: &call, Result: &res})
-				return
-			}
-
-			if a.cfg.Registry == nil {
-				res := tools.ExecResult{IsError: true, Output: "tool registry is not configured"}
-				results[idx] = provider.ToolResult{
-					ToolCallID: call.ID,
-					Name:       call.Name,
-					Content:    res.Output,
-					IsError:    true,
-				}
-				emit(Event{Type: EventToolEnd, ToolCall: &call, Result: &res})
-				return
-			}
-
-			toolImpl, ok := a.cfg.Registry.Get(call.Name)
-			if !ok {
-				res := tools.ExecResult{IsError: true, Output: fmt.Sprintf("unknown tool %q", call.Name)}
-				results[idx] = provider.ToolResult{
-					ToolCallID: call.ID,
-					Name:       call.Name,
-					Content:    res.Output,
-					IsError:    true,
-				}
-				emit(Event{Type: EventToolEnd, ToolCall: &call, Result: &res})
-				return
-			}
-
-			rawArgs := call.Arguments
-			if len(rawArgs) == 0 {
-				rawArgs = json.RawMessage(`{}`)
-			}
-			res, err := toolImpl.Execute(ctx, sess, rawArgs)
-			if err != nil {
-				res = tools.ExecResult{IsError: true, Output: err.Error()}
-			}
-			markMutated(call, res)
-			results[idx] = provider.ToolResult{
-				ToolCallID: call.ID,
-				Name:       call.Name,
-				Content:    res.Output,
-				IsError:    res.IsError,
-			}
-			emit(Event{Type: EventToolEnd, ToolCall: &call, Result: &res})
-		}(i, tc)
-	}
-
-	wg.Wait()
-	mutatedMu.Lock()
-	defer mutatedMu.Unlock()
 	return results, mutated
 }
 

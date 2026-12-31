@@ -26,14 +26,15 @@ type Config struct {
 
 	// Optional runtime limits and safety configuration. Zero values select
 	// Apollo's built-in safe defaults.
-	MaxIterations   int      `json:"max_iterations,omitempty"`
-	MaxToolCalls    int      `json:"max_tool_calls,omitempty"`
-	MaxOutputTokens int      `json:"max_output_tokens,omitempty"`
-	ContextWindow   int      `json:"context_window,omitempty"`
-	RunTimeoutSec   int      `json:"run_timeout_sec,omitempty"`
-	TokenBudget     int      `json:"token_budget,omitempty"`
-	PermissionMode  string   `json:"permission_mode,omitempty"`
-	VerifyCommands  []string `json:"verify_commands,omitempty"`
+	MaxIterations        int      `json:"max_iterations,omitempty"`
+	MaxToolCalls         int      `json:"max_tool_calls,omitempty"`
+	MaxParallelToolCalls int      `json:"max_parallel_tool_calls,omitempty"`
+	MaxOutputTokens      int      `json:"max_output_tokens,omitempty"`
+	ContextWindow        int      `json:"context_window,omitempty"`
+	RunTimeoutSec        int      `json:"run_timeout_sec,omitempty"`
+	TokenBudget          int      `json:"token_budget,omitempty"`
+	PermissionMode       string   `json:"permission_mode,omitempty"`
+	VerifyCommands       []string `json:"verify_commands,omitempty"`
 }
 
 // Provider describes a built-in or custom API endpoint. Type is the adapter

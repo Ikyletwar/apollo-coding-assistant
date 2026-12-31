@@ -187,6 +187,17 @@ func (r *Registry) SetSubagentMaxIterations(n int) {
 	}
 }
 
+// SetSubagentMaxParallelToolCalls configures concurrency in subsequent subagent batches.
+func (r *Registry) SetSubagentMaxParallelToolCalls(n int) {
+	if impl, ok := r.Get("task"); ok {
+		if task, ok := impl.(*TaskTool); ok {
+			task.mu.Lock()
+			task.maxParallelToolCalls = NormalizeMaxParallelToolCalls(n)
+			task.mu.Unlock()
+		}
+	}
+}
+
 // SetSubagentModels updates the default/subagent model IDs on the registered
 // task tool so model switching stays consistent across parent and children.
 func (r *Registry) SetSubagentModels(defaultModel, subagentModel string) {

@@ -240,6 +240,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdinTTY bool, std
 		fmt.Fprintf(stderr, "apollo: register tools: %v\n", err)
 		return 1
 	}
+	registry.SetSubagentMaxParallelToolCalls(cfg.MaxParallelToolCalls)
 
 	skillReport, err := prompt.DiscoverSkillsReport(globalDir, projectRoot)
 	if err != nil {
