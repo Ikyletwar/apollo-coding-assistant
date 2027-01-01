@@ -136,6 +136,7 @@ const (
 	EventThinkingDone  StreamEventType = "thinking_done"
 	EventTextDelta     StreamEventType = "text_delta"
 	EventToolCall      StreamEventType = "tool_call"
+	EventToolPreparing StreamEventType = "tool_preparing"
 	EventUsage         StreamEventType = "usage"
 	EventDone          StreamEventType = "done"
 	EventError         StreamEventType = "error"

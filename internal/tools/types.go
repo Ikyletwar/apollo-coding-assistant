@@ -186,6 +186,13 @@ type Tool interface {
 	Execute(ctx context.Context, sess *SessionContext, args json.RawMessage) (ExecResult, error)
 }
 
+// TrustedExecutor is implemented by tools that can run operator-configured
+// commands without interactive approval while retaining their normal safety
+// limits (timeouts, process-group cleanup, output caps, environment filtering).
+type TrustedExecutor interface {
+	ExecuteTrusted(ctx context.Context, sess *SessionContext, args json.RawMessage) (ExecResult, error)
+}
+
 // ExecResult contains structured output for the model and human/TUI display.
 type ExecResult struct {
 	Output      string

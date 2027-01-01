@@ -3,9 +3,12 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,6 +26,26 @@ type scriptedProvider struct {
 	fn   func(ctx context.Context, callNum int, req provider.ChatRequest) ([]provider.StreamEvent, error)
 	mu   sync.Mutex
 	seen []provider.ChatRequest
+}
+
+func TestCompleteResolvesOutputLimitForActiveModel(t *testing.T) {
+	p := &scriptedProvider{fn: func(_ context.Context, _ int, _ provider.ChatRequest) ([]provider.StreamEvent, error) {
+		return nil, nil
+	}}
+	ag := New(Config{Provider: p, ActiveModel: "first", MaxTokens: 900, AppConfig: config.Config{
+		MaxOutputTokens: 600,
+		Models:          map[string]config.ThinkingProfile{"first": {MaxOutputTokens: 300}},
+	}})
+	if _, err := ag.Complete(context.Background(), "", "hello"); err != nil {
+		t.Fatal(err)
+	}
+	ag.SetModel("second")
+	if _, err := ag.Complete(context.Background(), "", "hello"); err != nil {
+		t.Fatal(err)
+	}
+	if p.seen[0].MaxTokens != 300 || p.seen[1].MaxTokens != 600 {
+		t.Fatalf("output limits after model switch: %d, %d", p.seen[0].MaxTokens, p.seen[1].MaxTokens)
+	}
 }
 
 func (p *scriptedProvider) Name() string {
@@ -88,6 +111,27 @@ type gatedBashTool struct {
 	started     chan struct{}
 	release     <-chan struct{}
 	startedOnce sync.Once
+}
+
+type fixedOutputTool struct {
+	name   string
+	output string
+}
+
+func (f *fixedOutputTool) Spec() provider.ToolSpec {
+	name := f.name
+	if name == "" {
+		name = "fixed_output"
+	}
+	return provider.ToolSpec{
+		Name:        name,
+		Description: "test tool",
+		Parameters:  json.RawMessage(`{"type":"object","properties":{}}`),
+	}
+}
+
+func (f *fixedOutputTool) Execute(context.Context, *tools.SessionContext, json.RawMessage) (tools.ExecResult, error) {
+	return tools.ExecResult{Output: f.output}, nil
 }
 
 func (g *gatedBashTool) Spec() provider.ToolSpec {
@@ -257,11 +301,15 @@ func TestPruningAndCompactionKeepLastTwoTurnsAndPins(t *testing.T) {
 		t.Fatalf("expected recent tool output preserved, got: %q", pruned[len(pruned)-1].ToolResults[0].Content)
 	}
 
-	pins := []string{"Always keep CGO_ENABLED=0", "Target antiX Linux"}
-	compacted, summary, err := cm.Compact(context.Background(), msgs, pins, "main-model", "")
+	result, err := cm.Compact(context.Background(), msgs, "main-model", "")
 	if err != nil {
 		t.Fatalf("Compact failed: %v", err)
 	}
+	if !result.Compacted {
+		t.Fatal("expected compaction to occur for 8 turns")
+	}
+	compacted := result.Messages
+	summary := result.Summary
 	if comp.calls != 1 || comp.lastModel != "compact-mini" {
 		t.Fatalf("expected compact_model used once, calls=%d model=%q", comp.calls, comp.lastModel)
 	}
@@ -277,17 +325,222 @@ func TestPruningAndCompactionKeepLastTwoTurnsAndPins(t *testing.T) {
 		}
 	}
 
-	if !strings.Contains(compacted[0].Content, "Always keep CGO_ENABLED=0") ||
-		!strings.Contains(compacted[0].Content, "Target antiX Linux") {
-		t.Fatalf("expected pins preserved in compacted history, got:\n%s", compacted[0].Content)
-	}
-
 	tailJoined := ""
 	for _, m := range compacted[2:] {
 		tailJoined += m.Content + "\n"
 	}
 	if !strings.Contains(tailJoined, "User prompt 7") || !strings.Contains(tailJoined, "User prompt 8") {
 		t.Fatalf("expected last 2 turns preserved at tail, got:\n%s", tailJoined)
+	}
+}
+
+func TestCompactionNoOpKeepsRecentTurns(t *testing.T) {
+	comp := &fakeCompactor{}
+	cm := NewContextManager(ContextConfig{KeepRecentTurns: 2, Completer: comp})
+	msgs := []provider.Message{
+		{Role: provider.RoleUser, Content: "first"},
+		{Role: provider.RoleAssistant, Content: "reply one"},
+		{Role: provider.RoleUser, Content: "second"},
+		{Role: provider.RoleAssistant, Content: "reply two"},
+	}
+	result, err := cm.Compact(context.Background(), msgs, "model", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Compacted || result.Summary != "" || len(result.Messages) != len(msgs) {
+		t.Fatalf("compaction should be a no-op for recent-only history: %+v", result)
+	}
+	if comp.calls != 0 {
+		t.Fatalf("compactor called for no-op: %d", comp.calls)
+	}
+	empty, err := cm.Compact(context.Background(), nil, "model", "")
+	if err != nil || empty.Compacted || len(empty.Messages) != 0 {
+		t.Fatalf("empty compaction result = %+v err=%v", empty, err)
+	}
+}
+
+func TestCompactionTranscriptIsBounded(t *testing.T) {
+	comp := &fakeCompactor{}
+	cm := NewContextManager(ContextConfig{KeepRecentTurns: 1, Completer: comp})
+	huge := strings.Repeat("0123456789abcde\n", 10000)
+	msgs := []provider.Message{
+		{Role: provider.RoleUser, Content: "old task"},
+		{Role: provider.RoleAssistant, ToolCalls: []provider.ToolCall{{ID: "t", Name: "read_file", Arguments: json.RawMessage(`{}`)}}},
+		{Role: provider.RoleTool, ToolResults: []provider.ToolResult{{ToolCallID: "t", Name: "read_file", Content: huge}}},
+		{Role: provider.RoleUser, Content: "middle task"},
+		{Role: provider.RoleAssistant, Content: "middle reply"},
+		{Role: provider.RoleUser, Content: "recent task"},
+		{Role: provider.RoleAssistant, Content: "recent reply"},
+	}
+
+	result, err := cm.Compact(context.Background(), msgs, "model", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Compacted {
+		t.Fatal("expected compaction for three turns")
+	}
+	comp.mu.Lock()
+	transcript := comp.lastScript
+	comp.mu.Unlock()
+	if provider.EstimateTokens(transcript) > maxCompactionTranscriptTokens {
+		t.Fatalf("compaction transcript not bounded: %d tokens", provider.EstimateTokens(transcript))
+	}
+	if !strings.Contains(transcript, "middle omitted") {
+		t.Fatalf("bounded transcript missing omission marker: %q", transcript)
+	}
+}
+
+func TestAgentRepeatsCompactionWithinRun(t *testing.T) {
+	reg := tools.NewRegistry()
+	if err := reg.Register(&fixedOutputTool{name: "probe", output: "ok"}); err != nil {
+		t.Fatal(err)
+	}
+	comp := &fakeCompactor{}
+	ctxMgr := NewContextManager(ContextConfig{
+		CompactThreshold: 0.80,
+		MaxContextTokens: 3000,
+		Completer:        comp,
+	})
+	var calls atomic.Int32
+	prov := &scriptedProvider{
+		fn: func(_ context.Context, _ int, _ provider.ChatRequest) ([]provider.StreamEvent, error) {
+			n := calls.Add(1)
+			if n <= 2 {
+				return []provider.StreamEvent{
+					{Type: provider.EventToolCall, ToolCall: &provider.ToolCall{ID: fmt.Sprintf("c%d", n), Name: "probe", Arguments: json.RawMessage(`{}`)}},
+					{Type: provider.EventUsage, Usage: &provider.Usage{InputTokens: 2500, OutputTokens: 100}},
+					{Type: provider.EventDone},
+				}, nil
+			}
+			return []provider.StreamEvent{
+				{Type: provider.EventTextDelta, Delta: "finished"},
+				{Type: provider.EventDone},
+			}, nil
+		},
+	}
+	queue := NewPromptQueue()
+	queue.Enqueue("q1", "queued one")
+	queue.Enqueue("q2", "queued two")
+	ag := New(Config{
+		Provider:         prov,
+		Registry:         reg,
+		Queue:            queue,
+		ContextManager:   ctxMgr,
+		ActiveModel:      "model",
+		MaxContextTokens: 3000,
+	})
+	out, err := ag.Run(context.Background(), "initial task", nil)
+	if err != nil {
+		t.Fatalf("run failed: %v", err)
+	}
+	if out != "finished" {
+		t.Fatalf("output = %q", out)
+	}
+	comp.mu.Lock()
+	compactionCalls := comp.calls
+	comp.mu.Unlock()
+	if compactionCalls < 2 {
+		t.Fatalf("expected compaction to run repeatedly in one run, calls=%d", compactionCalls)
+	}
+}
+
+func TestAgentLimitsToolOutputBeforeProvider(t *testing.T) {
+	reg := tools.NewRegistry()
+	if err := reg.Register(&fixedOutputTool{name: "huge", output: strings.Repeat("A", 16000)}); err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	prov := &scriptedProvider{
+		fn: func(_ context.Context, _ int, _ provider.ChatRequest) ([]provider.StreamEvent, error) {
+			if calls.Add(1) == 1 {
+				return []provider.StreamEvent{
+					{Type: provider.EventToolCall, ToolCall: &provider.ToolCall{ID: "h1", Name: "huge", Arguments: json.RawMessage(`{}`)}},
+					{Type: provider.EventDone},
+				}, nil
+			}
+			return []provider.StreamEvent{
+				{Type: provider.EventTextDelta, Delta: "done"},
+				{Type: provider.EventDone},
+			}, nil
+		},
+	}
+	ag := New(Config{
+		Provider:         prov,
+		Registry:         reg,
+		ActiveModel:      "model",
+		MaxContextTokens: 6000,
+	})
+	if _, err := ag.Run(context.Background(), "run huge tool", nil); err != nil {
+		t.Fatal(err)
+	}
+	prov.mu.Lock()
+	reqs := append([]provider.ChatRequest(nil), prov.seen...)
+	prov.mu.Unlock()
+	if len(reqs) < 2 {
+		t.Fatalf("expected second provider request, got %d", len(reqs))
+	}
+	var toolContent string
+	for _, msg := range reqs[1].Messages {
+		if msg.Role == provider.RoleTool && len(msg.ToolResults) > 0 {
+			toolContent = msg.ToolResults[0].Content
+		}
+	}
+	if toolContent == "" || !strings.Contains(toolContent, "tool output truncated") {
+		t.Fatalf("tool result was not truncated: %q", toolContent)
+	}
+	limit := toolOutputTokenLimit(6000)
+	if got := provider.EstimateTokens(toolContent); got > limit {
+		t.Fatalf("limited tool result = %d tokens, limit %d", got, limit)
+	}
+}
+
+func TestAgentHardContextLimitFailsBeforeProvider(t *testing.T) {
+	var calls atomic.Int32
+	prov := &scriptedProvider{
+		fn: func(context.Context, int, provider.ChatRequest) ([]provider.StreamEvent, error) {
+			calls.Add(1)
+			return []provider.StreamEvent{{Type: provider.EventTextDelta, Delta: "unexpected"}, {Type: provider.EventDone}}, nil
+		},
+	}
+	ag := New(Config{
+		Provider:         prov,
+		ActiveModel:      "model",
+		MaxContextTokens: 200,
+	})
+	_, err := ag.Run(context.Background(), strings.Repeat("oversized prompt ", 600), nil)
+	if err == nil || !strings.Contains(err.Error(), "context window exceeded") {
+		t.Fatalf("expected hard context error, got %v", err)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("provider was called despite hard context overflow: %d", calls.Load())
+	}
+}
+
+func TestPruneToolOutputsBeyondRecentWithinSingleTurn(t *testing.T) {
+	cm := NewContextManager(ContextConfig{KeepRecentTurns: 2})
+	msgs := []provider.Message{{Role: provider.RoleUser, Content: "single long task"}}
+	for i := 0; i < 4; i++ {
+		msgs = append(msgs,
+			provider.Message{Role: provider.RoleAssistant, ToolCalls: []provider.ToolCall{{ID: fmt.Sprintf("c%d", i), Name: "read_file"}}},
+			provider.Message{Role: provider.RoleTool, ToolResults: []provider.ToolResult{{ToolCallID: fmt.Sprintf("c%d", i), Name: "read_file", Content: strings.Repeat("data\n", 100)}}},
+		)
+	}
+	pruned := cm.PruneToolOutputsBeyondRecent(msgs, 2)
+	if len(pruned) != len(msgs) {
+		t.Fatalf("message count changed: %d != %d", len(pruned), len(msgs))
+	}
+	for i := 0; i < 2; i++ {
+		content := pruned[2+i*2].ToolResults[0].Content
+		if !strings.Contains(content, "Pruned output") {
+			t.Fatalf("tool batch %d should be pruned: %q", i, content)
+		}
+	}
+	for i := 2; i < 4; i++ {
+		content := pruned[2+i*2].ToolResults[0].Content
+		if strings.Contains(content, "Pruned output") {
+			t.Fatalf("recent tool batch %d should be preserved: %q", i, content)
+		}
 	}
 }
 
@@ -304,7 +557,7 @@ func TestAgentCancelAndAutoCompactWithStore(t *testing.T) {
 	comp := &fakeCompactor{}
 	ctxMgr := NewContextManager(ContextConfig{
 		CompactThreshold: 0.80,
-		MaxContextTokens: 100,
+		MaxContextTokens: 2000,
 		CompactModel:     "compact-model",
 		Completer:        comp,
 	})
@@ -322,7 +575,7 @@ func TestAgentCancelAndAutoCompactWithStore(t *testing.T) {
 			case 2:
 				return []provider.StreamEvent{
 					{Type: provider.EventTextDelta, Delta: "Reply 2"},
-					{Type: provider.EventUsage, Usage: &provider.Usage{InputTokens: 85, OutputTokens: 10}},
+					{Type: provider.EventUsage, Usage: &provider.Usage{InputTokens: 1750, OutputTokens: 100}},
 					{Type: provider.EventDone},
 				}, nil
 			default:
@@ -340,7 +593,7 @@ func TestAgentCancelAndAutoCompactWithStore(t *testing.T) {
 		Store:            store,
 		SessionID:        "s-agent",
 		ActiveModel:      "main-model",
-		MaxContextTokens: 100,
+		MaxContextTokens: 2000,
 		AppConfig:        config.Config{CompactModel: "compact-model"},
 	})
 	ag.SetPins([]string{"Pin invariant"})
@@ -356,6 +609,12 @@ func TestAgentCancelAndAutoCompactWithStore(t *testing.T) {
 	}
 	if comp.calls != 1 {
 		t.Fatalf("expected auto-compact triggered on turn 3, calls=%d", comp.calls)
+	}
+	prov.mu.Lock()
+	lastReq := prov.seen[len(prov.seen)-1]
+	prov.mu.Unlock()
+	if !strings.Contains(lastReq.SystemSuffix, "Pin invariant") {
+		t.Fatalf("pinned notes missing from dynamic suffix after compaction: %q", lastReq.SystemSuffix)
 	}
 	checkpoint, ckErr := store.LoadCompaction("s-agent")
 	if ckErr != nil || strings.TrimSpace(checkpoint.MessagesJSON) == "" || checkpoint.ThroughMessageID <= 0 {
@@ -607,7 +866,8 @@ func TestAgentVerificationWorkflow(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Mutating write triggers configured verification command.
+	// Mutating write triggers configured verification command without a bash
+	// approval prompt, even in Normal mode.
 	var call int
 	prov := &scriptedProvider{
 		fn: func(_ context.Context, _ int, _ provider.ChatRequest) ([]provider.StreamEvent, error) {
@@ -625,14 +885,21 @@ func TestAgentVerificationWorkflow(t *testing.T) {
 			}, nil
 		},
 	}
+	var bashApprovals atomic.Int32
 	ag := New(Config{
 		Provider:       prov,
 		Registry:       reg,
 		Boundary:       boundary,
 		Locks:          locks,
 		ActiveModel:    "m",
-		PermissionMode: tools.ModeYOLO,
+		PermissionMode: tools.ModeNormal,
 		VerifyCommands: []string{"printf VERIFY_RAN"},
+		Approve: func(_ context.Context, req tools.ApprovalRequest) (bool, error) {
+			if req.ToolName == "bash" {
+				bashApprovals.Add(1)
+			}
+			return req.ToolName == "write_file", nil
+		},
 	})
 	var verifyEvents int
 	out, err := ag.Run(context.Background(), "write file", func(ev Event) {
@@ -648,6 +915,13 @@ func TestAgentVerificationWorkflow(t *testing.T) {
 	}
 	if verifyEvents != 1 || !strings.Contains(out, "Verification Results") || !strings.Contains(out, "VERIFY_RAN") {
 		t.Fatalf("verification did not run/appended: events=%d out=%q", verifyEvents, out)
+	}
+	if bashApprovals.Load() != 0 {
+		t.Fatalf("configured verification must not request bash approval, got %d prompts", bashApprovals.Load())
+	}
+	last, ok := ag.LastVerification()
+	if !ok || !last.Passed || len(last.Commands) != 1 || !last.Commands[0].Passed {
+		t.Fatalf("unexpected LastVerification: ok=%v report=%+v", ok, last)
 	}
 
 	// Read-only run must not trigger verification.
@@ -688,13 +962,549 @@ func TestAgentVerificationWorkflow(t *testing.T) {
 	if readVerify != 0 || strings.Contains(outRead, "SHOULD_NOT_RUN") {
 		t.Fatalf("read-only run triggered verification: events=%d out=%q", readVerify, outRead)
 	}
+	if _, ok := agRead.LastVerification(); ok {
+		t.Fatal("read-only run should not record a verification report")
+	}
 
-	report, failed, err := ag.VerifyNow(context.Background(), []string{"true", "false"})
+	// Explicit ad-hoc commands keep the normal bash approval path.
+	var explicitApprovals atomic.Int32
+	ag.SetApprovalFunc(func(_ context.Context, req tools.ApprovalRequest) (bool, error) {
+		if req.ToolName == "bash" {
+			explicitApprovals.Add(1)
+		}
+		return true, nil
+	})
+	report, err := ag.VerifyNow(context.Background(), []string{"true", "false"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !failed || !strings.Contains(report, "[ok] true") || !strings.Contains(report, "[failed] false") {
-		t.Fatalf("VerifyNow report=%q failed=%v err=%v", report, failed, err)
+	if report.Passed || !strings.Contains(report.Summary(), "[ok] true") || !strings.Contains(report.Summary(), "[failed] false") {
+		t.Fatalf("VerifyNow report=%q passed=%v err=%v", report.Summary(), report.Passed, err)
+	}
+	if explicitApprovals.Load() != 2 {
+		t.Fatalf("explicit VerifyNow should request approval per command, got %d", explicitApprovals.Load())
+	}
+}
+
+func TestAgentVerificationFailureRepairAndCap(t *testing.T) {
+	root := t.TempDir()
+	boundary, err := tools.NewBoundary(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	locks := tools.NewFileLockMap()
+	reg, err := tools.NewDefaultPhase5Registry(boundary, locks, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	newWriteThenFinal := func(path, content, final string) *scriptedProvider {
+		var calls int
+		return &scriptedProvider{
+			fn: func(_ context.Context, _ int, _ provider.ChatRequest) ([]provider.StreamEvent, error) {
+				calls++
+				if calls == 1 {
+					args, _ := json.Marshal(map[string]string{"path": path, "content": content})
+					return []provider.StreamEvent{
+						{Type: provider.EventToolCall, ToolCall: &provider.ToolCall{ID: "w1", Name: "write_file", Arguments: args}},
+						{Type: provider.EventDone},
+					}, nil
+				}
+				return []provider.StreamEvent{
+					{Type: provider.EventTextDelta, Delta: final},
+					{Type: provider.EventDone},
+				}, nil
+			},
+		}
+	}
+
+	t.Run("failure returns typed error", func(t *testing.T) {
+		ag := New(Config{
+			Provider:       newWriteThenFinal("out.txt", "bad", "work complete"),
+			Registry:       reg,
+			Boundary:       boundary,
+			Locks:          locks,
+			ActiveModel:    "m",
+			PermissionMode: tools.ModeYOLO,
+			VerifyCommands: []string{"false"},
+		})
+		var failedEvents int
+		out, err := ag.Run(context.Background(), "write file", func(ev Event) {
+			if ev.Type == EventVerify && ev.IsError {
+				failedEvents++
+			}
+		})
+		var verr *VerificationError
+		if !errors.As(err, &verr) {
+			t.Fatalf("expected VerificationError, got %T %v", err, err)
+		}
+		if verr.Report.Passed || len(verr.Report.Commands) != 1 || verr.Report.Commands[0].Passed {
+			t.Fatalf("unexpected verification report: %+v", verr.Report)
+		}
+		if failedEvents != 1 || !strings.Contains(out, "Verification Results") || !strings.Contains(out, "[failed] false") {
+			t.Fatalf("failure output/events wrong: events=%d out=%q", failedEvents, out)
+		}
+		last, ok := ag.LastVerification()
+		if !ok || last.Passed {
+			t.Fatalf("LastVerification should be failed: ok=%v report=%+v", ok, last)
+		}
+	})
+
+	t.Run("repair attempt fixes failure", func(t *testing.T) {
+		var calls atomic.Int32
+		var sawRepairPrompt atomic.Bool
+		prov := &scriptedProvider{
+			fn: func(_ context.Context, _ int, req provider.ChatRequest) ([]provider.StreamEvent, error) {
+				n := calls.Add(1)
+				for _, msg := range req.Messages {
+					if strings.Contains(msg.Content, "Verification failed") {
+						sawRepairPrompt.Store(true)
+					}
+				}
+				switch n {
+				case 1:
+					args, _ := json.Marshal(map[string]string{"path": "out.txt", "content": "bad"})
+					return []provider.StreamEvent{
+						{Type: provider.EventToolCall, ToolCall: &provider.ToolCall{ID: "w1", Name: "write_file", Arguments: args}},
+						{Type: provider.EventDone},
+					}, nil
+				case 2:
+					return []provider.StreamEvent{
+						{Type: provider.EventTextDelta, Delta: "first attempt"},
+						{Type: provider.EventDone},
+					}, nil
+				case 3:
+					args, _ := json.Marshal(map[string]string{"path": "out.txt", "content": "good"})
+					return []provider.StreamEvent{
+						{Type: provider.EventToolCall, ToolCall: &provider.ToolCall{ID: "w2", Name: "write_file", Arguments: args}},
+						{Type: provider.EventDone},
+					}, nil
+				default:
+					return []provider.StreamEvent{
+						{Type: provider.EventTextDelta, Delta: "fixed"},
+						{Type: provider.EventDone},
+					}, nil
+				}
+			},
+		}
+		ag := New(Config{
+			Provider:             prov,
+			Registry:             reg,
+			Boundary:             boundary,
+			Locks:                locks,
+			ActiveModel:          "m",
+			PermissionMode:       tools.ModeYOLO,
+			VerifyCommands:       []string{"grep -q good out.txt"},
+			VerifyRepairAttempts: 1,
+		})
+		var verifyEvents int
+		out, err := ag.Run(context.Background(), "write file", func(ev Event) {
+			if ev.Type == EventVerify {
+				verifyEvents++
+			}
+		})
+		if err != nil {
+			t.Fatalf("repair run failed: %v", err)
+		}
+		if calls.Load() != 4 || verifyEvents != 2 {
+			t.Fatalf("unexpected repair flow calls=%d verifyEvents=%d", calls.Load(), verifyEvents)
+		}
+		if !sawRepairPrompt.Load() {
+			t.Fatal("model never received verification repair prompt")
+		}
+		if !strings.Contains(out, "fixed") || !strings.Contains(out, "Verification Results") {
+			t.Fatalf("final output = %q", out)
+		}
+		last, ok := ag.LastVerification()
+		if !ok || !last.Passed || len(last.Commands) != 1 || !last.Commands[0].Passed {
+			t.Fatalf("LastVerification should pass after repair: ok=%v report=%+v", ok, last)
+		}
+	})
+
+	t.Run("repair attempts are capped", func(t *testing.T) {
+		var calls atomic.Int32
+		prov := &scriptedProvider{
+			fn: func(_ context.Context, _ int, _ provider.ChatRequest) ([]provider.StreamEvent, error) {
+				n := calls.Add(1)
+				if n == 1 {
+					args, _ := json.Marshal(map[string]string{"path": "out.txt", "content": "bad"})
+					return []provider.StreamEvent{
+						{Type: provider.EventToolCall, ToolCall: &provider.ToolCall{ID: "w1", Name: "write_file", Arguments: args}},
+						{Type: provider.EventDone},
+					}, nil
+				}
+				return []provider.StreamEvent{
+					{Type: provider.EventTextDelta, Delta: "still done"},
+					{Type: provider.EventDone},
+				}, nil
+			},
+		}
+		ag := New(Config{
+			Provider:             prov,
+			Registry:             reg,
+			Boundary:             boundary,
+			Locks:                locks,
+			ActiveModel:          "m",
+			PermissionMode:       tools.ModeYOLO,
+			VerifyCommands:       []string{"false"},
+			VerifyRepairAttempts: 99,
+		})
+		var verifyEvents int
+		_, err := ag.Run(context.Background(), "write file", func(ev Event) {
+			if ev.Type == EventVerify {
+				verifyEvents++
+			}
+		})
+		var verr *VerificationError
+		if !errors.As(err, &verr) {
+			t.Fatalf("expected VerificationError, got %T %v", err, err)
+		}
+		wantCalls := int32(MaxVerifyRepairAttempts + 2)
+		if calls.Load() != wantCalls || verifyEvents != MaxVerifyRepairAttempts+1 {
+			t.Fatalf("repair loop not capped: calls=%d want=%d verifyEvents=%d want=%d",
+				calls.Load(), wantCalls, verifyEvents, MaxVerifyRepairAttempts+1)
+		}
+	})
+}
+func TestAgentMaxToolCallsPersistsPairedHistoryAndResumes(t *testing.T) {
+	store, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.CreateSession("s-limit", "limit"); err != nil {
+		t.Fatal(err)
+	}
+	prov := &scriptedProvider{
+		fn: func(_ context.Context, _ int, _ provider.ChatRequest) ([]provider.StreamEvent, error) {
+			return []provider.StreamEvent{
+				{Type: provider.EventToolCall, ToolCall: &provider.ToolCall{ID: "a", Name: "missing", Arguments: json.RawMessage(`{}`)}},
+				{Type: provider.EventToolCall, ToolCall: &provider.ToolCall{ID: "b", Name: "missing", Arguments: json.RawMessage(`{}`)}},
+				{Type: provider.EventDone},
+			}, nil
+		},
+	}
+	ag := New(Config{
+		Provider:     prov,
+		Store:        store,
+		SessionID:    "s-limit",
+		ActiveModel:  "m",
+		MaxToolCalls: 1,
+	})
+	if _, err := ag.Run(context.Background(), "tools", nil); err == nil || !strings.Contains(err.Error(), "maximum tool calls limit") {
+		t.Fatalf("expected max tool calls error, got %v", err)
+	}
+	restored, err := LoadSessionHistory(store, "s-limit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(restored.Warnings) != 0 {
+		t.Fatalf("unexpected repair warnings: %v", restored.Warnings)
+	}
+	var calls []string
+	var results []string
+	for _, msg := range restored.History {
+		for _, tc := range msg.ToolCalls {
+			calls = append(calls, tc.ID)
+		}
+		for _, tr := range msg.ToolResults {
+			results = append(results, tr.ToolCallID)
+			if !tr.IsError {
+				t.Fatalf("limit placeholder should be an error result: %+v", tr)
+			}
+		}
+	}
+	if !reflect.DeepEqual(calls, []string{"a", "b"}) || !reflect.DeepEqual(results, []string{"a", "b"}) {
+		t.Fatalf("history not paired: calls=%v results=%v history=%+v", calls, results, restored.History)
+	}
+
+	// Resume must send a protocol-valid history to the provider.
+	var seen []provider.Message
+	resumeProv := &scriptedProvider{
+		fn: func(_ context.Context, _ int, req provider.ChatRequest) ([]provider.StreamEvent, error) {
+			seen = append([]provider.Message(nil), req.Messages...)
+			return []provider.StreamEvent{
+				{Type: provider.EventTextDelta, Delta: "resumed"},
+				{Type: provider.EventDone},
+			}, nil
+		},
+	}
+	resumed := New(Config{Provider: resumeProv, Store: store, SessionID: "s-limit", ActiveModel: "m"})
+	resumed.RestoreSession("s-limit", restored.History, restored.Pins, restored.NextTurn)
+	if _, err := resumed.Run(context.Background(), "continue", nil); err != nil {
+		t.Fatalf("resume after limit failed: %v", err)
+	}
+	sawAssistant, sawTool := false, false
+	for _, msg := range seen {
+		if msg.Role == provider.RoleAssistant && len(msg.ToolCalls) == 2 {
+			sawAssistant = true
+		}
+		if msg.Role == provider.RoleTool && len(msg.ToolResults) == 2 {
+			sawTool = true
+		}
+	}
+	if !sawAssistant || !sawTool {
+		t.Fatalf("resumed provider request missing paired tool history: %+v", seen)
+	}
+}
+
+type cancelWaitTool struct {
+	started chan struct{}
+}
+
+func (t *cancelWaitTool) Spec() provider.ToolSpec {
+	return provider.ToolSpec{Name: "wait_tool", Description: "wait", Parameters: json.RawMessage(`{"type":"object","properties":{}}`)}
+}
+
+func (t *cancelWaitTool) Execute(ctx context.Context, _ *tools.SessionContext, _ json.RawMessage) (tools.ExecResult, error) {
+	select {
+	case <-t.started:
+	default:
+		close(t.started)
+	}
+	<-ctx.Done()
+	return tools.ExecResult{IsError: true, Output: ctx.Err().Error()}, nil
+}
+
+func TestAgentCancellationPersistsPairedToolHistory(t *testing.T) {
+	store, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.CreateSession("s-cancel", "cancel"); err != nil {
+		t.Fatal(err)
+	}
+	reg := tools.NewRegistry()
+	tool := &cancelWaitTool{started: make(chan struct{})}
+	if err := reg.Register(tool); err != nil {
+		t.Fatal(err)
+	}
+	var toolCalls atomic.Int32
+	prov := &scriptedProvider{
+		fn: func(_ context.Context, _ int, _ provider.ChatRequest) ([]provider.StreamEvent, error) {
+			if toolCalls.Add(1) == 1 {
+				return []provider.StreamEvent{
+					{Type: provider.EventToolCall, ToolCall: &provider.ToolCall{ID: "wait-1", Name: "wait_tool", Arguments: json.RawMessage(`{}`)}},
+					{Type: provider.EventDone},
+				}, nil
+			}
+			return []provider.StreamEvent{
+				{Type: provider.EventTextDelta, Delta: "should not happen"},
+				{Type: provider.EventDone},
+			}, nil
+		},
+	}
+	ag := New(Config{
+		Provider:       prov,
+		Registry:       reg,
+		Store:          store,
+		SessionID:      "s-cancel",
+		ActiveModel:    "m",
+		PermissionMode: tools.ModeYOLO,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := ag.Run(ctx, "run tool", nil)
+		done <- err
+	}()
+	<-tool.started
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context canceled, got %v", err)
+	}
+	restored, err := LoadSessionHistory(store, "s-cancel")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(restored.Warnings) != 0 {
+		t.Fatalf("unexpected repair warnings: %v", restored.Warnings)
+	}
+	sawCall, sawResult := false, false
+	for _, msg := range restored.History {
+		for _, tc := range msg.ToolCalls {
+			if tc.ID == "wait-1" {
+				sawCall = true
+			}
+		}
+		for _, tr := range msg.ToolResults {
+			if tr.ToolCallID == "wait-1" && tr.IsError {
+				sawResult = true
+			}
+		}
+	}
+	if !sawCall || !sawResult {
+		t.Fatalf("canceled tool history not paired: %+v", restored.History)
+	}
+}
+
+func TestLoadSessionHistoryRepairsOrphanAndMissingToolRows(t *testing.T) {
+	store, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.CreateSession("s-repair", "repair"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddMessage("s-repair", 1, "user", "start"); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate crash after persisting assistant tool calls with no tool result.
+	assistant := provider.Message{
+		Role: provider.RoleAssistant,
+		ToolCalls: []provider.ToolCall{
+			{ID: "c1", Name: "read_file", Arguments: json.RawMessage(`{"path":"a"}`)},
+			{ID: "c2", Name: "read_file", Arguments: json.RawMessage(`{"path":"b"}`)},
+		},
+	}
+	meta, _ := provider.EncodeMessageMetadata(assistant)
+	if _, err := store.AddStructuredMessage("s-repair", 1, string(assistant.Role), "", meta); err != nil {
+		t.Fatal(err)
+	}
+	// Orphan tool result without a matching assistant call must be dropped.
+	orphan := provider.Message{Role: provider.RoleTool, ToolResults: []provider.ToolResult{{ToolCallID: "missing", Name: "read_file", Content: "stale"}}}
+	orphanMeta, _ := provider.EncodeMessageMetadata(orphan)
+	if _, err := store.AddStructuredMessage("s-repair", 2, string(orphan.Role), "", orphanMeta); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddMessage("s-repair", 2, "user", "next"); err != nil {
+		t.Fatal(err)
+	}
+
+	restored, err := LoadSessionHistory(store, "s-repair")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(restored.Warnings) < 3 {
+		t.Fatalf("expected repair/drop warnings, got %v", restored.Warnings)
+	}
+	var toolResults []provider.ToolResult
+	for _, msg := range restored.History {
+		if msg.Role == provider.RoleTool {
+			for _, tr := range msg.ToolResults {
+				if tr.ToolCallID == "missing" {
+					t.Fatalf("orphan tool result survived: %+v", restored.History)
+				}
+				toolResults = append(toolResults, tr)
+			}
+		}
+	}
+	if len(toolResults) != 2 {
+		t.Fatalf("expected 2 synthesized results, got %+v history=%+v", toolResults, restored.History)
+	}
+	for _, tr := range toolResults {
+		if !tr.IsError || !strings.Contains(tr.Content, "missing") {
+			t.Fatalf("synthesized result not explicit: %+v", tr)
+		}
+	}
+}
+
+func TestRepairHistoryLeavesValidHistoryUnchanged(t *testing.T) {
+	history := []provider.Message{
+		{Role: provider.RoleUser, Content: "hello"},
+		{Role: provider.RoleAssistant, Content: "calling", ToolCalls: []provider.ToolCall{{ID: "c1", Name: "read_file", Arguments: json.RawMessage(`{"path":"a"}`)}}},
+		{Role: provider.RoleTool, ToolResults: []provider.ToolResult{{ToolCallID: "c1", Name: "read_file", Content: "ok"}}},
+		{Role: provider.RoleAssistant, Content: "done"},
+	}
+	before, _ := json.Marshal(history)
+	repaired, warnings := repairHistory(cloneMessageSlice(history), nil)
+	after, _ := json.Marshal(repaired)
+	if len(warnings) != 0 || string(before) != string(after) {
+		t.Fatalf("valid history changed: warnings=%v before=%s after=%s", warnings, before, after)
+	}
+}
+
+type appendingCompactor struct {
+	store     *db.Store
+	sessionID string
+	appended  bool
+}
+
+func (c *appendingCompactor) CompleteCompaction(context.Context, string, string, string) (string, error) {
+	if !c.appended {
+		c.appended = true
+		if _, err := c.store.AddMessage(c.sessionID, 99, "user", "concurrent append"); err != nil {
+			return "", err
+		}
+	}
+	return "1. Tujuan & Scope User\nsummary", nil
+}
+
+func TestCompactionCheckpointDoesNotHideConcurrentAppendAndFailureKeepsHistory(t *testing.T) {
+	store, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.CreateSession("s-compact", "compact"); err != nil {
+		t.Fatal(err)
+	}
+	// Persist several turns so compaction has old history to summarize.
+	var history []provider.Message
+	for i := 0; i < 5; i++ {
+		user := provider.Message{Role: provider.RoleUser, Content: fmt.Sprintf("user %d", i)}
+		assistant := provider.Message{Role: provider.RoleAssistant, Content: fmt.Sprintf("reply %d", i)}
+		history = append(history, user, assistant)
+		for _, msg := range []provider.Message{user, assistant} {
+			meta, _ := provider.EncodeMessageMetadata(msg)
+			if _, err := store.AddStructuredMessage("s-compact", int64(i+1), string(msg.Role), msg.Content, meta); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	comp := &appendingCompactor{store: store, sessionID: "s-compact"}
+	ctxMgr := NewContextManager(ContextConfig{KeepRecentTurns: 2, Completer: comp})
+	ag := New(Config{
+		Provider:       &scriptedProvider{fn: func(context.Context, int, provider.ChatRequest) ([]provider.StreamEvent, error) { return nil, nil }},
+		Store:          store,
+		SessionID:      "s-compact",
+		ContextManager: ctxMgr,
+		ActiveModel:    "m",
+		// Prevent restore from resetting the test's session binding.
+		MaxContextTokens: 2000,
+	})
+	ag.RestoreSession("s-compact", history, nil, 5)
+	// Reset the watermark to the messages already present before compaction so
+	// the append performed by the compactor is after the snapshot.
+	ag.mu.Lock()
+	ag.lastPersistID, _ = store.MaxMessageID("s-compact")
+	ag.mu.Unlock()
+
+	summary, compacted, err := ag.CompactNow(context.Background())
+	if err != nil || !compacted || summary == "" {
+		t.Fatalf("compaction failed: summary=%q compacted=%v err=%v", summary, compacted, err)
+	}
+	checkpoint, err := store.LoadCompaction("s-compact")
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored, err := LoadSessionHistory(store, "s-compact")
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundAppend := false
+	for _, msg := range restored.History {
+		if msg.Content == "concurrent append" {
+			foundAppend = true
+		}
+	}
+	if !foundAppend {
+		t.Fatalf("concurrent append hidden by checkpoint watermark %d: history=%+v", checkpoint.ThroughMessageID, restored.History)
+	}
+
+	// Persistence failure during compaction must leave in-memory history intact.
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	before := ag.Messages()
+	if _, _, err := ag.CompactNow(context.Background()); err == nil {
+		t.Fatal("expected compaction checkpoint persistence failure on closed store")
+	}
+	after := ag.Messages()
+	if !reflect.DeepEqual(before, after) {
+		t.Fatalf("compaction failure mutated history: before=%+v after=%+v", before, after)
 	}
 }
 

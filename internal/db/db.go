@@ -211,6 +211,14 @@ func (s *Store) AddMessage(sessionID string, turn int64, role, content string) (
 	return s.AddStructuredMessage(sessionID, turn, role, content, "")
 }
 
+// StoredMessage is a structured transcript row ready for insertion. Metadata
+// carries the serialized provider message when available.
+type StoredMessage struct {
+	Role     string
+	Content  string
+	Metadata string
+}
+
 // AddStructuredMessage persists a message plus optional JSON metadata (for
 // example a serialized provider.Message carrying tool calls/results).
 func (s *Store) AddStructuredMessage(sessionID string, turn int64, role, content, metadata string) (int64, error) {
@@ -219,6 +227,36 @@ func (s *Store) AddStructuredMessage(sessionID string, turn int64, role, content
 		return 0, err
 	}
 	return r.LastInsertId()
+}
+
+// AddStructuredMessages atomically persists a batch of transcript rows in
+// order. It is used to keep an assistant tool-call message and its matching
+// tool-result message (or placeholder results) consistent across crashes.
+func (s *Store) AddStructuredMessages(sessionID string, turn int64, msgs []StoredMessage) ([]int64, error) {
+	if len(msgs) == 0 {
+		return nil, nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	ids := make([]int64, 0, len(msgs))
+	for _, msg := range msgs {
+		r, err := tx.Exec(`INSERT INTO messages(session_id,turn,role,content,metadata) VALUES (?,?,?,?,?)`, sessionID, turn, msg.Role, msg.Content, msg.Metadata)
+		if err != nil {
+			return nil, err
+		}
+		id, err := r.LastInsertId()
+		if err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return ids, nil
 }
 func (s *Store) Messages(sessionID string) ([]Message, error) {
 	rows, err := s.db.Query(`SELECT id,session_id,turn,role,content,metadata,created_at FROM messages WHERE session_id=? ORDER BY id`, sessionID)

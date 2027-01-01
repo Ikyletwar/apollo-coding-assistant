@@ -150,6 +150,34 @@ func TestCollapsibleThinkingAndToolCtrlO(t *testing.T) {
 	}
 }
 
+func TestToolPreviewAndCollapseOnNextTurn(t *testing.T) {
+	m := NewModel(Options{})
+	tc := &provider.ToolCall{ID: "cmd", Name: "bash", Arguments: json.RawMessage(`{"command":"mkdir -p project"}`)}
+	m.handleAgentEvent(agent.Event{Type: agent.EventToolStart, ToolCall: tc})
+	if got := m.renderBlock(m.blocks[len(m.blocks)-1]); !strings.Contains(got, "mkdir -p project") {
+		t.Fatalf("running command missing: %s", got)
+	}
+	m.handleAgentEvent(agent.Event{Type: agent.EventToolEnd, ToolCall: tc, Result: &tools.ExecResult{Output: "first\nsecond\nthird"}})
+	got := m.renderBlock(m.blocks[len(m.blocks)-1])
+	if !strings.Contains(got, "first") || !strings.Contains(got, "second") || strings.Contains(got, "third") {
+		t.Fatalf("unexpected preview: %s", got)
+	}
+	m.toggleLatestCollapsible()
+	if !m.blocks[len(m.blocks)-1].Expanded {
+		t.Fatal("expected expanded tool")
+	}
+	m.appendUserBlock("next turn")
+	if m.blocks[len(m.blocks)-2].Expanded {
+		t.Fatal("previous tool remained expanded")
+	}
+
+	write := &provider.ToolCall{ID: "write", Name: "write_file", Arguments: json.RawMessage(`{"path":"project/index.html"}`)}
+	m.handleAgentEvent(agent.Event{Type: agent.EventToolStart, ToolCall: write})
+	if got := m.renderBlock(m.blocks[len(m.blocks)-1]); !strings.Contains(got, "project/index.html") {
+		t.Fatalf("running file path missing: %s", got)
+	}
+}
+
 func TestShortcutsStatusBarAutocompleteEscAndDoubleCtrlC(t *testing.T) {
 	root := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(root, "internal", "tui"), 0755); err != nil {

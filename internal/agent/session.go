@@ -92,5 +92,109 @@ func LoadSessionHistory(store *db.Store, sessionID string) (RestoredSession, err
 			out.Warnings = append(out.Warnings, fmt.Sprintf("skipped message %d with unknown role %q", rec.ID, rec.Role))
 		}
 	}
+	out.History, out.Warnings = repairHistory(out.History, out.Warnings)
 	return out, nil
+}
+
+// repairHistory makes restored provider history protocol-safe: every
+// assistant tool call gets a matching tool result (synthesizing explicit error
+// results for missing ones), orphan tool results are dropped with a warning,
+// and empty tool-result messages are removed. Valid histories are returned
+// unchanged.
+func repairHistory(history []provider.Message, warnings []string) ([]provider.Message, []string) {
+	if len(history) == 0 {
+		return history, warnings
+	}
+	type callRef struct {
+		call   provider.ToolCall
+		answer *provider.ToolResult
+	}
+	var repaired []provider.Message
+	var pending []callRef
+	flushPending := func() {
+		if len(pending) == 0 {
+			return
+		}
+		missing := make([]provider.ToolResult, 0)
+		for _, ref := range pending {
+			if ref.answer == nil {
+				warnings = append(warnings, fmt.Sprintf("repaired history: missing tool result for call %q (%s)", ref.call.ID, ref.call.Name))
+				missing = append(missing, provider.ToolResult{
+					ToolCallID: ref.call.ID,
+					Name:       ref.call.Name,
+					Content:    "tool result missing from persisted history (repaired)",
+					IsError:    true,
+				})
+			}
+		}
+		if len(missing) > 0 {
+			if n := len(repaired); n > 0 && repaired[n-1].Role == provider.RoleTool {
+				repaired[n-1].ToolResults = append(repaired[n-1].ToolResults, missing...)
+			} else {
+				repaired = append(repaired, provider.Message{Role: provider.RoleTool, ToolResults: missing})
+			}
+		}
+		pending = nil
+	}
+	for _, msg := range history {
+		switch msg.Role {
+		case provider.RoleAssistant:
+			flushPending()
+			if len(msg.ToolCalls) == 0 {
+				repaired = append(repaired, msg)
+				continue
+			}
+			repaired = append(repaired, msg)
+			pending = make([]callRef, len(msg.ToolCalls))
+			for i, tc := range msg.ToolCalls {
+				pending[i] = callRef{call: tc}
+			}
+		case provider.RoleTool:
+			if len(pending) == 0 {
+				warnings = append(warnings, "repaired history: dropped orphan tool result message")
+				continue
+			}
+			// Match results by ToolCallID. Results for unknown calls are
+			// dropped; duplicated results keep the first one.
+			matched := make([]provider.ToolResult, 0, len(msg.ToolResults))
+			for _, tr := range msg.ToolResults {
+				found := false
+				for i := range pending {
+					if pending[i].call.ID != tr.ToolCallID {
+						continue
+					}
+					found = true
+					if pending[i].answer == nil {
+						result := tr
+						pending[i].answer = &result
+						matched = append(matched, tr)
+					} else {
+						warnings = append(warnings, fmt.Sprintf("repaired history: dropped duplicate tool result for call %q", tr.ToolCallID))
+					}
+					break
+				}
+				if !found {
+					warnings = append(warnings, fmt.Sprintf("repaired history: dropped orphan tool result for call %q", tr.ToolCallID))
+				}
+			}
+			if len(matched) > 0 {
+				repaired = append(repaired, provider.Message{Role: provider.RoleTool, ToolResults: matched})
+			}
+			allAnswered := true
+			for _, ref := range pending {
+				if ref.answer == nil {
+					allAnswered = false
+					break
+				}
+			}
+			if allAnswered {
+				pending = nil
+			}
+		default:
+			flushPending()
+			repaired = append(repaired, msg)
+		}
+	}
+	flushPending()
+	return repaired, warnings
 }

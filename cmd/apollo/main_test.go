@@ -373,7 +373,7 @@ func TestBuildModelOptionsSortedAndIncludesActive(t *testing.T) {
 	cfg.Models["cached-model"] = config.ThinkingProfile{}
 
 	options := buildModelOptionsWithFetched(cfg, "tokenrouter", "active-model", []string{"remote-model", "remote-model"})
-	want := []string{"active-model", "cached-model", "remote-model", "stale-model"}
+	want := []string{"remote-model"}
 	if len(options) != len(want) {
 		t.Fatalf("expected %d live model options, got %d: %+v", len(want), len(options), options)
 	}
@@ -621,5 +621,106 @@ func TestFetchProviderModelDetailsExtractsContextWindowMetadata(t *testing.T) {
 	}
 	if cfg.EffectiveContextWindow("missing", 0) != 128000 {
 		t.Fatalf("missing model should fall back to 128000")
+	}
+}
+
+func TestHeadlessVerificationFailureExitCodeAndJSON(t *testing.T) {
+	root := t.TempDir()
+	t.Chdir(root)
+	configHome := setupTestConfig(t, "unused")
+	configPath := filepath.Join(configHome, "apollo", "config.json")
+
+	var requests int
+	var mu sync.Mutex
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requests++
+		call := requests
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		if call == 1 {
+			fmt.Fprintln(w, `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"w1","function":{"name":"write_file","arguments":"{\"path\":\"out.txt\",\"content\":\"bad\"}"}}]}}]}`)
+			fmt.Fprintln(w, `data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`)
+		} else {
+			fmt.Fprintln(w, `data: {"choices":[{"delta":{"content":"work complete"}}]}`)
+			fmt.Fprintln(w, `data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":4}}`)
+		}
+		fmt.Fprintln(w, "data: [DONE]")
+		fmt.Fprintln(w)
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}))
+	defer server.Close()
+
+	writeConfig := func(verifyCommands string, repairAttempts int) {
+		t.Helper()
+		cfg := fmt.Sprintf(`{
+  "provider": "mock",
+  "model": "mock-model",
+  "permission_mode": "yolo",
+  "verify_commands": [%s],
+  "verify_repair_attempts": %d,
+  "providers": {
+    "mock": {"type": "openai", "base_url": %q, "api_key": "test-key"}
+  }
+}`, verifyCommands, repairAttempts, server.URL)
+		if err := os.WriteFile(configPath, []byte(cfg), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Failing configured verification: trusted execution without a TTY in
+	// YOLO mode, non-zero exit, and structured JSON status.
+	writeConfig(`"test -f out.txt && grep -q good out.txt"`, 0)
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{"--json", "-p", "write out.txt"}, strings.NewReader(""), false, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("expected exit 1 on verification failure, got %d stderr=%q stdout=%q", code, stderr.String(), stdout.String())
+	}
+	var result headlessJSONResult
+	if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
+		t.Fatalf("invalid JSON output %q: %v", stdout.String(), err)
+	}
+	if result.Status != "verification_failed" || result.Error == "" || !strings.Contains(result.Error, "verification failed") {
+		t.Fatalf("unexpected failure JSON: %+v", result)
+	}
+	if result.Verification == nil || result.Verification.Passed || len(result.Verification.Commands) != 1 || result.Verification.Commands[0].Passed {
+		t.Fatalf("unexpected verification JSON: %+v", result.Verification)
+	}
+	if !strings.Contains(result.FinalText, "work complete") || !strings.Contains(result.FinalText, "[failed]") {
+		t.Fatalf("final text missing work/verification report: %q", result.FinalText)
+	}
+
+	// Plain headless failure also exits non-zero with a clear stderr message.
+	writeConfig(`"false"`, 0)
+	mu.Lock()
+	requests = 0
+	mu.Unlock()
+	stdout.Reset()
+	stderr.Reset()
+	code = run(context.Background(), []string{"-p", "write out.txt"}, strings.NewReader(""), false, &stdout, &stderr)
+	if code != 1 || !strings.Contains(stderr.String(), "verification failed") {
+		t.Fatalf("expected plain failure exit 1, code=%d stderr=%q", code, stderr.String())
+	}
+
+	// Passing verification exits 0 and reports status ok.
+	writeConfig(`"test -f out.txt"`, 0)
+	mu.Lock()
+	requests = 0
+	mu.Unlock()
+	stdout.Reset()
+	stderr.Reset()
+	code = run(context.Background(), []string{"--json", "-p", "write out.txt"}, strings.NewReader(""), false, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("expected exit 0 on passing verification, code=%d stderr=%q", code, stderr.String())
+	}
+	result = headlessJSONResult{}
+	if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
+		t.Fatalf("invalid JSON output %q: %v", stdout.String(), err)
+	}
+	if result.Status != "ok" || result.Error != "" || result.Verification == nil || !result.Verification.Passed {
+		t.Fatalf("unexpected success JSON: %+v", result)
 	}
 }

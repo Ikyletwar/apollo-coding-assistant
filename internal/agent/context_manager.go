@@ -31,6 +31,19 @@ type ContextConfig struct {
 	Completer        CompactionCompleter
 }
 
+// CompactionResult describes the outcome of a compaction attempt. Compacted is
+// false when there is not enough old history to remove; in that case Messages
+// is an unchanged clone of the input and Summary is empty.
+type CompactionResult struct {
+	Messages  []provider.Message
+	Summary   string
+	Compacted bool
+}
+
+// Compaction transcript input is bounded so a very large history cannot make
+// the summarization request itself exceed the model context window.
+const maxCompactionTranscriptTokens = 12000
+
 type ContextManager struct {
 	cfg ContextConfig
 }
@@ -92,49 +105,70 @@ func (cm *ContextManager) PruneOldToolOutputs(msgs []provider.Message, currentTu
 		maxTurn = turns[len(turns)-1]
 	}
 
-	out := make([]provider.Message, len(msgs))
-	for i, m := range msgs {
-		cp := m
-		if len(m.Thinking) > 0 {
-			cp.Thinking = append([]provider.ThinkingBlock(nil), m.Thinking...)
+	out := cloneMessageSlice(msgs)
+	for i, m := range out {
+		if m.Role != provider.RoleTool || len(m.ToolResults) == 0 {
+			continue
 		}
-		if len(m.ToolCalls) > 0 {
-			cp.ToolCalls = append([]provider.ToolCall(nil), m.ToolCalls...)
+		age := maxTurn - turns[i]
+		if age < cm.cfg.PruneTurnAge {
+			continue
 		}
-		if m.Role == provider.RoleTool && len(m.ToolResults) > 0 {
-			age := maxTurn - turns[i]
-			prunedResults := make([]provider.ToolResult, len(m.ToolResults))
-			for j, tr := range m.ToolResults {
-				if age >= cm.cfg.PruneTurnAge {
-					lineCount := countLines(tr.Content)
-					name := tr.Name
-					if name == "" {
-						name = "tool"
-					}
-					prunedResults[j] = provider.ToolResult{
-						ToolCallID: tr.ToolCallID,
-						Name:       tr.Name,
-						IsError:    tr.IsError,
-						Content:    fmt.Sprintf("[Pruned output of %s (%d lines) to save context tokens]", name, lineCount),
-					}
-				} else {
-					prunedResults[j] = tr
-				}
-			}
-			cp.ToolResults = prunedResults
+		for j := range m.ToolResults {
+			m.ToolResults[j] = prunedToolResult(m.ToolResults[j])
 		}
-		out[i] = cp
 	}
 	return out
+}
+
+// PruneToolOutputsBeyondRecent replaces all but the most recent tool-result
+// batches with short placeholders. It is used under context pressure, including
+// within a single long user turn where turn-age pruning cannot remove anything.
+func (cm *ContextManager) PruneToolOutputsBeyondRecent(msgs []provider.Message, keepRecent int) []provider.Message {
+	if len(msgs) == 0 {
+		return nil
+	}
+	if keepRecent < 0 {
+		keepRecent = 0
+	}
+	out := cloneMessageSlice(msgs)
+	kept := 0
+	for i := len(out) - 1; i >= 0; i-- {
+		m := &out[i]
+		if m.Role != provider.RoleTool || len(m.ToolResults) == 0 {
+			continue
+		}
+		if kept < keepRecent {
+			kept++
+			continue
+		}
+		for j := range m.ToolResults {
+			m.ToolResults[j] = prunedToolResult(m.ToolResults[j])
+		}
+	}
+	return out
+}
+
+func prunedToolResult(tr provider.ToolResult) provider.ToolResult {
+	lineCount := countLines(tr.Content)
+	name := tr.Name
+	if name == "" {
+		name = "tool"
+	}
+	return provider.ToolResult{
+		ToolCallID: tr.ToolCallID,
+		Name:       tr.Name,
+		IsError:    tr.IsError,
+		Content:    fmt.Sprintf("[Pruned output of %s (%d lines) to save context tokens]", name, lineCount),
+	}
 }
 
 func (cm *ContextManager) Compact(
 	ctx context.Context,
 	msgs []provider.Message,
-	pins []string,
 	activeModel string,
 	systemPrefix string,
-) ([]provider.Message, string, error) {
+) (CompactionResult, error) {
 	model := strings.TrimSpace(cm.cfg.CompactModel)
 	if model == "" {
 		model = strings.TrimSpace(activeModel)
@@ -149,21 +183,27 @@ func (cm *ContextManager) Compact(
 		totalTurns = turns[len(turns)-1] + 1
 	}
 
+	// Nothing is old enough to summarize: keep all recent turns untouched.
+	if len(msgs) == 0 || totalTurns <= cm.cfg.KeepRecentTurns {
+		return CompactionResult{Messages: cloneMessageSlice(msgs)}, nil
+	}
+	cutoffTurn := totalTurns - cm.cfg.KeepRecentTurns
 	keepFromIdx := len(msgs)
-	if totalTurns > cm.cfg.KeepRecentTurns && len(msgs) > 0 {
-		cutoffTurn := totalTurns - cm.cfg.KeepRecentTurns
-		for i, t := range turns {
-			if t >= cutoffTurn {
-				keepFromIdx = i
-				break
-			}
+	for i, t := range turns {
+		if t >= cutoffTurn {
+			keepFromIdx = i
+			break
 		}
+	}
+	if keepFromIdx <= 0 {
+		return CompactionResult{Messages: cloneMessageSlice(msgs)}, nil
 	}
 
 	older := msgs[:keepFromIdx]
 	recent := cloneMessageSlice(msgs[keepFromIdx:])
 
 	transcript := formatTranscript(older)
+	transcript = truncateMiddleTokens(transcript, maxCompactionTranscriptTokens)
 	var summary string
 	var err error
 	if cm.cfg.Completer != nil && strings.TrimSpace(transcript) != "" {
@@ -173,28 +213,14 @@ func (cm *ContextManager) Compact(
 		}
 		summary, err = cm.cfg.Completer.CompleteCompaction(ctx, model, sys, transcript)
 		if err != nil {
-			return nil, "", err
+			return CompactionResult{}, err
 		}
 	}
 	if strings.TrimSpace(summary) == "" {
 		summary = fallbackFiveSectionSummary(older)
 	}
 
-	var cleanPins []string
-	for _, p := range pins {
-		if t := strings.TrimSpace(p); t != "" {
-			cleanPins = append(cleanPins, t)
-		}
-	}
-
 	var b strings.Builder
-	if len(cleanPins) > 0 {
-		b.WriteString("# Pinned Notes\n")
-		for _, p := range cleanPins {
-			fmt.Fprintf(&b, "- %s\n", p)
-		}
-		b.WriteString("\n")
-	}
 	b.WriteString("# Compacted History Summary\n")
 	b.WriteString(strings.TrimSpace(summary))
 
@@ -206,12 +232,40 @@ func (cm *ContextManager) Compact(
 		},
 		provider.Message{
 			Role:    provider.RoleAssistant,
-			Content: "Compacted history and pinned notes received.",
+			Content: "Compacted history received.",
 		},
 	)
 	compacted = append(compacted, recent...)
 
-	return compacted, strings.TrimSpace(summary), nil
+	return CompactionResult{
+		Messages:  compacted,
+		Summary:   strings.TrimSpace(summary),
+		Compacted: true,
+	}, nil
+}
+
+// truncateMiddleTokens keeps the beginning and end of text within an estimated
+// token budget, inserting an explicit omission marker. The character budget is
+// deliberately conservative relative to the provider heuristic (3.5 chars per
+// token) so framing does not push the result over the budget.
+func truncateMiddleTokens(text string, maxTokens int) string {
+	if maxTokens <= 0 || provider.EstimateTokens(text) <= maxTokens {
+		return text
+	}
+	runes := []rune(text)
+	marker := "\n... [middle omitted to fit context budget] ...\n"
+	budget := maxTokens*3 - len([]rune(marker))
+	if budget < 0 {
+		budget = 0
+	}
+	head := budget * 2 / 3
+	tail := budget - head
+	head = min(head, len(runes))
+	tail = min(tail, len(runes)-head)
+	if tail < 0 {
+		tail = 0
+	}
+	return string(runes[:head]) + marker + string(runes[len(runes)-tail:])
 }
 
 func countLines(s string) int {
@@ -257,6 +311,8 @@ func fallbackFiveSectionSummary(older []provider.Message) string {
 	if len(userHints) > 0 {
 		goal = strings.Join(userHints, "; ")
 	}
+	// The fallback must not recreate a huge context when user prompts are long.
+	goal = truncateMiddleTokens(goal, 1000)
 	return fmt.Sprintf(`1. Tujuan & Scope User
 - %s
 

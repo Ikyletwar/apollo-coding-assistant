@@ -76,6 +76,8 @@ func handleSlashCommand(ctx context.Context, raw string, m *Model) (SlashActionO
 		return cmdVerify(ctx, m, rest)
 	case "/mcp":
 		return cmdMCP(ctx, m, rest)
+	case "/connect":
+		return cmdConnect(m, rest), nil
 	case "/setup":
 		return SlashActionOutcome{Handled: true, Notice: m.formatSetupReport()}, nil
 	case "/sessions":
@@ -137,7 +139,7 @@ func modePickerItems() []PickerItem {
 	return []PickerItem{
 		{ID: "mode-plan", Label: "Plan", Detail: "Read-only planning", Mode: tools.ModePlan},
 		{ID: "mode-normal", Label: "Normal", Detail: "Prompt before mutations", Mode: tools.ModeNormal},
-		{ID: "mode-yolo", Label: "YOLO", Detail: "Auto-allow project edits; guard deletes", Mode: tools.ModeYOLO},
+		{ID: "mode-yolo", Label: "YOLO", Detail: "Auto-allow project file edits; shell asks approval", Mode: tools.ModeYOLO},
 		{ID: "mode-admin", Label: "Admin", Detail: "Unrestricted access", Mode: tools.ModeAdmin},
 	}
 }
@@ -420,27 +422,34 @@ func cmdThink(m *Model, rest string) SlashActionOutcome {
 
 func cmdCompact(ctx context.Context, m *Model) (SlashActionOutcome, error) {
 	if m.IsRunning() {
-		return SlashActionOutcome{Handled: true, IsError: true, Notice: "Cannot compact while the agent is running. Press Esc first."}, nil
+		return SlashActionOutcome{Handled: true, IsError: true, Notice: "Cannot compact while the agent or a command is running. Press Esc first."}, nil
 	}
-	if m.opts.Agent == nil {
-		return SlashActionOutcome{Handled: true, IsError: true, Notice: "No agent is configured for this session."}, nil
+	return compactOutcome(ctx, m.opts.Agent), nil
+}
+
+func compactOutcome(ctx context.Context, ag *agent.Agent) SlashActionOutcome {
+	if ag == nil {
+		return SlashActionOutcome{Handled: true, IsError: true, Notice: "No agent is configured for this session."}
 	}
-	if len(m.opts.Agent.Messages()) == 0 {
-		return SlashActionOutcome{Handled: true, Notice: "Nothing to compact."}, nil
+	if len(ag.Messages()) == 0 {
+		return SlashActionOutcome{Handled: true, Notice: "Nothing to compact."}
 	}
-	summary, err := m.opts.Agent.CompactNow(ctx)
+	summary, compacted, err := ag.CompactNow(ctx)
 	if err != nil {
-		return SlashActionOutcome{Handled: true, IsError: true, Notice: "Compaction failed: " + err.Error()}, nil
+		return SlashActionOutcome{Handled: true, IsError: true, Notice: "Compaction failed: " + err.Error()}
+	}
+	if !compacted {
+		return SlashActionOutcome{Handled: true, Notice: "Nothing to compact: not enough old turns while preserving recent turns."}
 	}
 	notice := "Context compacted."
 	if strings.TrimSpace(summary) != "" {
 		notice += "\n" + strings.TrimSpace(summary)
 	}
 	out := SlashActionOutcome{Handled: true, Notice: notice}
-	if used := m.opts.Agent.ContextUsed(); used > 0 {
+	if used := ag.ContextUsed(); used > 0 {
 		out.UsedTokens = used
 	}
-	return out, nil
+	return out
 }
 
 func cmdPin(m *Model, rest string) (SlashActionOutcome, error) {
@@ -489,6 +498,9 @@ func cmdPin(m *Model, rest string) (SlashActionOutcome, error) {
 }
 
 func cmdUndo(m *Model, rest string) (SlashActionOutcome, error) {
+	if m.IsRunning() {
+		return SlashActionOutcome{Handled: true, IsError: true, Notice: "Cannot undo while the agent or a command is running. Press Esc first."}, nil
+	}
 	if m.opts.Store == nil {
 		return SlashActionOutcome{Handled: true, IsError: true, Notice: "Session store is not configured; /undo is unavailable."}, nil
 	}
@@ -680,6 +692,9 @@ func collectCompletion(ctx context.Context, prov provider.Provider, req provider
 }
 
 func cmdInit(ctx context.Context, m *Model) (SlashActionOutcome, error) {
+	if m.IsRunning() {
+		return SlashActionOutcome{Handled: true, IsError: true, Notice: "Cannot run /init while the agent or a command is running. Press Esc first."}, nil
+	}
 	root := strings.TrimSpace(m.opts.ProjectRoot)
 	if root == "" {
 		wd, err := os.Getwd()
@@ -688,21 +703,33 @@ func cmdInit(ctx context.Context, m *Model) (SlashActionOutcome, error) {
 		}
 		root = wd
 	}
+	return initOutcome(ctx, root, m.opts.Agent, m.opts.Config, m.activeProvider, m.activeModel, m.thinkingLevel)
+}
+
+func initOutcome(
+	ctx context.Context,
+	root string,
+	ag *agent.Agent,
+	cfg config.Config,
+	providerName string,
+	model string,
+	thinking provider.ThinkingLevel,
+) (SlashActionOutcome, error) {
 	var completer prompt.InitCompleter
-	if m.opts.Agent != nil {
-		completer = agentInitCompleter{ag: m.opts.Agent}
+	if ag != nil {
+		completer = agentInitCompleter{ag: ag}
 	} else {
-		provName := nonEmptyOr(m.activeProvider, m.opts.Config.Provider)
-		prov, err := provider.BuildFromConfig(m.opts.Config, provName, nil)
+		provName := nonEmptyOr(providerName, cfg.Provider)
+		prov, err := provider.BuildFromConfig(cfg, provName, nil)
 		if err != nil {
 			return SlashActionOutcome{Handled: true, IsError: true, Notice: "Cannot initialize provider for /init: " + err.Error()}, nil
 		}
-		model := nonEmptyOr(m.activeModel, m.opts.Config.Model)
+		model = nonEmptyOr(model, cfg.Model)
 		completer = providerInitCompleter{
 			prov:     prov,
 			model:    model,
-			thinking: m.thinkingLevel,
-			profile:  m.opts.Config.Models[model],
+			thinking: thinking,
+			profile:  cfg.Models[model],
 		}
 	}
 	generated, err := prompt.GenerateInit(ctx, root, completer, true)
@@ -833,21 +860,50 @@ func cmdReload(m *Model) SlashActionOutcome {
 }
 
 func cmdVerify(ctx context.Context, m *Model, rest string) (SlashActionOutcome, error) {
-	cmds := m.opts.Config.VerifyCommands
-	if trimmed := strings.TrimSpace(rest); trimmed != "" {
-		cmds = []string{trimmed}
+	if m.IsRunning() {
+		return SlashActionOutcome{Handled: true, IsError: true, Notice: "Cannot verify while the agent or a command is running. Press Esc first."}, nil
 	}
+	cmds := verifyCommands(m.opts.Config.VerifyCommands, rest)
 	if len(cmds) == 0 {
 		return SlashActionOutcome{Handled: true, Notice: "No verification commands configured. Add \"verify_commands\" to config.json or run /verify <command>."}, nil
 	}
-	if m.opts.Agent == nil {
+	// Explicit /verify <command> keeps normal bash approval semantics; the
+	// operator-configured command list is trusted and runs without a prompt.
+	return verifyOutcome(ctx, m.opts.Agent, cmds, strings.TrimSpace(rest) == "")
+}
+
+func verifyCommands(configured []string, rest string) []string {
+	if trimmed := strings.TrimSpace(rest); trimmed != "" {
+		return []string{trimmed}
+	}
+	return append([]string(nil), configured...)
+}
+
+func verifyOutcome(ctx context.Context, ag *agent.Agent, cmds []string, trusted bool) (SlashActionOutcome, error) {
+	if ag == nil {
 		return SlashActionOutcome{Handled: true, IsError: true, Notice: "No agent configured."}, nil
 	}
-	summary, failed, err := m.opts.Agent.VerifyNow(ctx, cmds)
+	if ctx.Err() != nil {
+		return SlashActionOutcome{}, ctx.Err()
+	}
+	var report agent.VerificationReport
+	var err error
+	if trusted {
+		report, err = ag.VerifyConfigured(ctx, cmds)
+	} else {
+		report, err = ag.VerifyNow(ctx, cmds)
+	}
 	if err != nil {
 		return SlashActionOutcome{Handled: true, IsError: true, Notice: "Verification error: " + err.Error()}, nil
 	}
-	return SlashActionOutcome{Handled: true, IsError: failed, Notice: summary}, nil
+	if ctx.Err() != nil {
+		return SlashActionOutcome{}, ctx.Err()
+	}
+	summary := report.Summary()
+	if !report.Passed && summary != "" {
+		summary = "Verification failed.\n" + summary
+	}
+	return SlashActionOutcome{Handled: true, IsError: !report.Passed, Notice: summary}, nil
 }
 
 func configFilePath() string {
@@ -901,7 +957,7 @@ func (m *Model) formatSetupReport() string {
 		fmt.Fprintf(&b, "Model thinking profiles: %s\n", strings.Join(modelNames, ", "))
 	}
 	b.WriteString("Config values may reference environment variables such as \"$OPENROUTER_API_KEY\"; they are expanded in memory at load time.\n")
-	b.WriteString("Edit the config file to add providers/models, then use /model to switch seamlessly.")
+	b.WriteString("Use /connect to add an OpenAI-compatible or Anthropic-compatible provider with its API key, or edit the config file to add providers/models and use /model to switch.")
 	return b.String()
 }
 

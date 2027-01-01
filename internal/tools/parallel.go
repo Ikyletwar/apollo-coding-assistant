@@ -67,16 +67,8 @@ func ToolCallConflictKeys(call provider.ToolCall) []string {
 			}
 		}
 	case "bash":
-		var args struct {
-			Command string `json:"command"`
-		}
-		if len(call.Arguments) > 0 && json.Unmarshal(call.Arguments, &args) == nil {
-			if isSafeReadOnlyCommand(strings.TrimSpace(args.Command)) {
-				return nil
-			}
-		}
-		// Shell commands can touch arbitrary paths or shared caches, so a
-		// mutating command is ordered against everything in the same batch.
+		// Shell semantics cannot be classified safely from command text, so any
+		// shell call acts as a global barrier in a tool batch.
 		return []string{"*"}
 	}
 	return nil

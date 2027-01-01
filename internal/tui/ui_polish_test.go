@@ -411,7 +411,7 @@ func TestModelCatalogRefreshUpdatesOptionsContextAndPicker(t *testing.T) {
 		Models:         []ModelOption{{Provider: "tokenrouter", Model: "some/model", Label: "some/model"}},
 		PermissionMode: tools.ModeNormal,
 		ThinkingLevel:  provider.ThinkingNone,
-		RefreshModels: func(_ context.Context, activeProvider, activeModel string) ([]ModelOption, map[string]int, error) {
+		RefreshModels: func(_ context.Context, _ config.Config, activeProvider, activeModel string) ([]ModelOption, map[string]int, error) {
 			if activeProvider != "tokenrouter" || activeModel == "" {
 				t.Errorf("refresh called with provider=%q model=%q", activeProvider, activeModel)
 			}
@@ -506,5 +506,57 @@ func TestModelCatalogRefreshUpdatesOptionsContextAndPicker(t *testing.T) {
 	sendMsg(m, manual)
 	if notice := lastNoticeText(m); !strings.Contains(notice, "Models refreshed") {
 		t.Fatalf("expected manual refresh notice, got %q", notice)
+	}
+}
+
+func TestModelRefreshRemovesMissingModelsAndSwitchesActive(t *testing.T) {
+	cfg := config.Default()
+	cfg.Providers["p"] = config.Provider{Type: "openai"}
+	ag := agent.New(agent.Config{ActiveModel: "gone", AppConfig: cfg})
+	m := NewModel(Options{
+		Agent:          ag,
+		Config:         cfg,
+		ActiveProvider: "p",
+		ActiveModel:    "gone",
+		Models: []ModelOption{
+			{Provider: "p", Model: "alive", Label: "alive"},
+			{Provider: "p", Model: "gone", Label: "gone"},
+		},
+	})
+	sendMsg(m, tea.WindowSizeMsg{Width: 120, Height: 30})
+
+	// Live catalog drops "gone" and adds "fresh".
+	sendMsg(m, ModelsRefreshedMsg{
+		Models: []ModelOption{
+			{Provider: "p", Model: "alive", Label: "alive", ContextWindow: 64_000},
+			{Provider: "p", Model: "fresh", Label: "fresh", ContextWindow: 128_000},
+		},
+		ContextWindows: map[string]int{"alive": 64_000, "fresh": 128_000},
+	})
+	if len(m.opts.Models) != 2 {
+		t.Fatalf("models = %+v, want alive+fresh only", m.opts.Models)
+	}
+	for _, opt := range m.opts.Models {
+		if opt.Model == "gone" {
+			t.Fatalf("removed model still present: %+v", m.opts.Models)
+		}
+	}
+	if m.activeModel != "alive" || ag.ActiveModel() != "alive" {
+		t.Fatalf("active model not switched away from removed one: m=%q agent=%q", m.activeModel, ag.ActiveModel())
+	}
+	if !strings.Contains(lastNoticeText(m), "no longer available") {
+		t.Fatalf("missing switch notice: %q", lastNoticeText(m))
+	}
+
+	// Subsequent live catalog drops "fresh" and "alive" in favor of "next".
+	sendMsg(m, ModelsRefreshedMsg{
+		Models:         []ModelOption{{Provider: "p", Model: "next", Label: "next", ContextWindow: 200_000}},
+		ContextWindows: map[string]int{"next": 200_000},
+	})
+	if len(m.opts.Models) != 1 || m.opts.Models[0].Model != "next" {
+		t.Fatalf("models = %+v, want only next", m.opts.Models)
+	}
+	if m.activeModel != "next" {
+		t.Fatalf("active model = %q, want next", m.activeModel)
 	}
 }

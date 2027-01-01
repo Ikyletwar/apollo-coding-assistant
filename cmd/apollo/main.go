@@ -175,13 +175,13 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdinTTY bool, std
 	// makes an extra startup request and relies on explicit config plus
 	// model-family detection.
 	var initialModelOptions []tui.ModelOption
-	var modelRefresher func(context.Context, string, string) ([]tui.ModelOption, map[string]int, error)
+	var modelRefresher func(context.Context, config.Config, string, string) ([]tui.ModelOption, map[string]int, error)
 	if !headless {
 		cache := loadModelCatalogCache(modelCatalogCachePath(globalDir))
 		catalogs := catalogsFromModelCache(cache)
 		cfg.DetectedContextWindows = mergeDetectedContextWindows(cfg.DetectedContextWindows, flattenCatalogContextWindows(catalogs))
 		initialModelOptions = buildModelOptionsFromCatalogs(cfg, providerName, model, catalogs)
-		modelRefresher = newModelCatalogRefresher(cfg, globalDir)
+		modelRefresher = newModelCatalogRefresher(globalDir)
 	}
 
 	projectRoot, err := os.Getwd()
@@ -241,6 +241,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdinTTY bool, std
 		return 1
 	}
 	registry.SetSubagentMaxParallelToolCalls(cfg.MaxParallelToolCalls)
+	registry.SetBashSecretValues(cfg.SecretValues())
 
 	skillReport, err := prompt.DiscoverSkillsReport(globalDir, projectRoot)
 	if err != nil {
@@ -333,6 +334,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdinTTY bool, std
 		ActiveModel:      model,
 		Models:           initialModelOptions,
 		RefreshModels:    modelRefresher,
+		DetectModels:     fetchProviderModelsWithError,
 		PermissionMode:   permissionMode,
 		ThinkingLevel:    provider.ThinkingNone,
 		MaxContextTokens: 0,
@@ -420,12 +422,22 @@ type fetchedProviderModel struct {
 }
 
 func fetchProviderModels(ctx context.Context, providerName string, p config.Provider) []string {
-	infos := fetchProviderModelDetails(ctx, providerName, p)
+	models, _ := fetchProviderModelsWithError(ctx, providerName, p)
+	return models
+}
+
+func fetchProviderModelsWithError(ctx context.Context, providerName string, p config.Provider) ([]string, error) {
+	infos, err := fetchProviderModelDetailsWithError(ctx, providerName, p)
+	if err != nil {
+		return nil, err
+	}
 	out := make([]string, 0, len(infos))
 	for _, m := range infos {
-		out = append(out, m.ID)
+		if id := strings.TrimSpace(m.ID); id != "" {
+			out = append(out, id)
+		}
 	}
-	return out
+	return out, nil
 }
 
 func fetchProviderModelDetails(ctx context.Context, providerName string, p config.Provider) []fetchedProviderModel {
@@ -709,14 +721,16 @@ type headlessJSONDiagnostic struct {
 }
 
 type headlessJSONResult struct {
-	SessionID      string                   `json:"session_id"`
-	Model          string                   `json:"model"`
-	PermissionMode string                   `json:"permission_mode"`
-	FinalText      string                   `json:"final_text"`
-	Error          string                   `json:"error,omitempty"`
-	Canceled       bool                     `json:"canceled,omitempty"`
-	Usage          provider.Usage           `json:"usage"`
-	Diagnostics    []headlessJSONDiagnostic `json:"diagnostics,omitempty"`
+	SessionID      string                    `json:"session_id"`
+	Model          string                    `json:"model"`
+	PermissionMode string                    `json:"permission_mode"`
+	Status         string                    `json:"status"`
+	FinalText      string                    `json:"final_text"`
+	Error          string                    `json:"error,omitempty"`
+	Canceled       bool                      `json:"canceled,omitempty"`
+	Usage          provider.Usage            `json:"usage"`
+	Verification   *agent.VerificationReport `json:"verification,omitempty"`
+	Diagnostics    []headlessJSONDiagnostic  `json:"diagnostics,omitempty"`
 }
 
 func runHeadless(ctx context.Context, ag *agent.Agent, promptText string, stdout, stderr io.Writer, jsonOutput bool) int {
@@ -745,11 +759,19 @@ func runHeadless(ctx context.Context, ag *agent.Agent, promptText string, stdout
 	finalText, err := ag.Run(ctx, promptText, onEvent)
 
 	exitCode := 0
+	status := "ok"
 	if err != nil {
 		if ctx.Err() != nil || errors.Is(err, context.Canceled) {
 			exitCode = 130
+			status = "canceled"
 		} else {
 			exitCode = 1
+			var verifyErr *agent.VerificationError
+			if errors.As(err, &verifyErr) {
+				status = "verification_failed"
+			} else {
+				status = "error"
+			}
 		}
 	}
 	if jsonOutput {
@@ -757,9 +779,14 @@ func runHeadless(ctx context.Context, ag *agent.Agent, promptText string, stdout
 			SessionID:      ag.SessionID(),
 			Model:          ag.ActiveModel(),
 			PermissionMode: string(ag.PermissionMode()),
+			Status:         status,
 			FinalText:      strings.TrimRight(finalText, "\n"),
 			Usage:          ag.UsageTotals(),
 			Diagnostics:    diagnostics,
+		}
+		if report, ok := ag.LastVerification(); ok {
+			copied := report
+			result.Verification = &copied
 		}
 		if err != nil {
 			result.Error = err.Error()
@@ -802,10 +829,12 @@ func runTUI(
 		}
 	}
 	if err := tui.Run(ctx, model); err != nil {
+		if errors.Is(err, tui.ErrShutdownTimeout) || ctx.Err() == nil {
+			fmt.Fprintf(stderr, "apollo: %v\n", err)
+		}
 		if ctx.Err() != nil {
 			return 130
 		}
-		fmt.Fprintf(stderr, "apollo: %v\n", err)
 		return 1
 	}
 	if ctx.Err() != nil {

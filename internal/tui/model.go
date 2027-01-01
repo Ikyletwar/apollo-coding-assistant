@@ -2,8 +2,13 @@ package tui
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/apollo-cli/apollo/internal/agent"
@@ -20,29 +25,39 @@ const doubleCtrlCWindow = 2 * time.Second
 
 var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 
+// modelLifecycle holds shutdown state shared between the UI model and the
+// goroutines it launches. It is allocated separately so goroutines can capture
+// a stable pointer without racing on Model copies in tests.
+type modelLifecycle struct {
+	activeWG     sync.WaitGroup
+	shuttingDown atomic.Bool
+}
+
 // SlashActionOutcome allows an external command router (wired in later phases)
 // to execute or hand off a slash command while keeping TUI state synchronized.
 type SlashActionOutcome struct {
-	Handled       bool
-	Notice        string
-	IsError       bool
-	ClearChat     bool
-	NewSessionID  string
-	NewTitle      string
-	NewMode       tools.PermissionMode
-	NewProvider   string
-	NewModel      string
-	NewThinking   provider.ThinkingLevel
-	UsedTokens    int
-	MaxTokens     int
-	RefreshModels bool
-	OpenPicker    PickerKind
-	PickerItems   []PickerItem
-	PendingAdmin  bool
-	ReplacePins   bool
-	Pins          []string
-	Quit          bool
-	ForwardPrompt string
+	Handled         bool
+	Notice          string
+	IsError         bool
+	ClearChat       bool
+	NewSessionID    string
+	NewTitle        string
+	NewMode         tools.PermissionMode
+	NewProvider     string
+	NewModel        string
+	NewThinking     provider.ThinkingLevel
+	UsedTokens      int
+	MaxTokens       int
+	RefreshModels   bool
+	OpenPicker      PickerKind
+	OpenConnectForm bool
+	PendingConnect  *connectRequest
+	PickerItems     []PickerItem
+	PendingAdmin    bool
+	ReplacePins     bool
+	Pins            []string
+	Quit            bool
+	ForwardPrompt   string
 }
 
 // SlashHandler processes slash commands entered in the TUI input box.
@@ -66,11 +81,23 @@ type Model struct {
 	toolBlockByID  map[string]int
 	queuedBlockBy  map[string]int
 
-	agentRunning bool
-	cancelRun    context.CancelFunc
-	runSeq       int
-	runStartedAt time.Time
-	spinnerFrame int
+	agentRunning         bool
+	cancelRun            context.CancelFunc
+	runSeq               int
+	runStartedAt         time.Time
+	spinnerFrame         int
+	runThinkingRequested bool
+	runThinkingReceived  bool
+	runTextReceived      bool
+
+	commandRunning bool
+	commandName    string
+	commandCancel  context.CancelFunc
+
+	lifecycle        *modelLifecycle
+	generation       uint64
+	activeGeneration uint64
+	shutdownTimeout  time.Duration
 
 	activeProvider  string
 	activeModel     string
@@ -83,6 +110,10 @@ type Model struct {
 	sessionTitle    string
 	usageByModel    map[string]usageTotals
 	usageModelOrder []string
+
+	connectForm         *connectFormState
+	connectDetecting    bool
+	modelCatalogVersion uint64
 
 	pickerKind   PickerKind
 	pickerItems  []PickerItem
@@ -103,13 +134,14 @@ type Model struct {
 	acStart      int
 	acEnd        int
 
-	slashHandler SlashHandler
-	eventSender  func(tea.Msg)
-	runCtx       context.Context
-	nextBlockID  int
-	lastCtrlC    time.Time
-	now          func() time.Time
-	quitting     bool
+	slashHandler        SlashHandler
+	defaultSlashHandler bool
+	eventSender         func(tea.Msg)
+	runCtx              context.Context
+	nextBlockID         int
+	lastCtrlC           time.Time
+	now                 func() time.Time
+	quitting            bool
 
 	refreshingModels  bool
 	lastModelsRefresh time.Time
@@ -177,35 +209,39 @@ func NewModel(opts Options, slashHandler ...SlashHandler) *Model {
 	vp := viewport.New(80, 20)
 
 	var handler SlashHandler
+	defaultHandler := false
 	if len(slashHandler) > 0 {
 		handler = slashHandler[0]
 	} else {
 		handler = NewDefaultSlashHandler()
+		defaultHandler = true
 	}
 
 	m := &Model{
-		opts:           opts,
-		styles:         DefaultStyles(),
-		width:          80,
-		height:         24,
-		viewport:       vp,
-		input:          ta,
-		toolBlockByID:  make(map[string]int),
-		queuedBlockBy:  make(map[string]int),
-		activeProvider: strings.TrimSpace(opts.ActiveProvider),
-		activeModel:    strings.TrimSpace(opts.ActiveModel),
-		permissionMode: mode,
-		thinkingLevel:  think,
-		usedContext:    opts.UsedContext,
-		maxContext:     maxCtx,
-		pins:           append([]string(nil), opts.InitialPins...),
-		sessionID:      strings.TrimSpace(opts.SessionID),
-		sessionTitle:   strings.TrimSpace(opts.SessionTitle),
-		usageByModel:   make(map[string]usageTotals),
-		commands:       cmds,
-		slashHandler:   handler,
-		runCtx:         context.Background(),
-		now:            nowFn,
+		opts:                opts,
+		lifecycle:           &modelLifecycle{},
+		styles:              DefaultStyles(),
+		width:               80,
+		height:              24,
+		viewport:            vp,
+		input:               ta,
+		toolBlockByID:       make(map[string]int),
+		queuedBlockBy:       make(map[string]int),
+		activeProvider:      strings.TrimSpace(opts.ActiveProvider),
+		activeModel:         strings.TrimSpace(opts.ActiveModel),
+		permissionMode:      mode,
+		thinkingLevel:       think,
+		usedContext:         opts.UsedContext,
+		maxContext:          maxCtx,
+		pins:                append([]string(nil), opts.InitialPins...),
+		sessionID:           strings.TrimSpace(opts.SessionID),
+		sessionTitle:        strings.TrimSpace(opts.SessionTitle),
+		usageByModel:        make(map[string]usageTotals),
+		commands:            cmds,
+		slashHandler:        handler,
+		defaultSlashHandler: defaultHandler,
+		runCtx:              context.Background(),
+		now:                 nowFn,
 	}
 
 	if m.activeModel == "" {
@@ -308,9 +344,10 @@ func (m *Model) Blocks() []ChatBlock {
 	return out
 }
 
-// IsRunning reports whether an agent turn is currently executing.
+// IsRunning reports whether an agent turn, async slash command, or provider
+// model detection is executing.
 func (m *Model) IsRunning() bool {
-	return m.agentRunning
+	return m.agentRunning || m.commandRunning || m.connectDetecting
 }
 
 // sessionUsageTotals returns cumulative token usage across models in this
@@ -352,17 +389,40 @@ func (m *Model) AutocompleteState() (AutocompleteKind, []AutocompleteCandidate, 
 	return m.acKind, m.acCandidates, m.acCursor
 }
 
+func (m *Model) ensureLifecycle() *modelLifecycle {
+	if m.lifecycle == nil {
+		m.lifecycle = &modelLifecycle{}
+	}
+	return m.lifecycle
+}
+
+func (m *Model) isShuttingDown() bool {
+	return m.lifecycle != nil && m.lifecycle.shuttingDown.Load()
+}
+
 // MakeApprovalFunc returns an ApprovalFunc that routes tool permission prompts
 // into the TUI's modal approval queue safely.
 func (m *Model) MakeApprovalFunc(send func(tea.Msg)) tools.ApprovalFunc {
+	return m.makeApprovalFunc(send, 0)
+}
+
+func (m *Model) makeApprovalFunc(send func(tea.Msg), generation uint64) tools.ApprovalFunc {
+	lc := m.ensureLifecycle()
 	return func(ctx context.Context, req tools.ApprovalRequest) (bool, error) {
+		if lc.shuttingDown.Load() {
+			return false, nil
+		}
 		replyCh := make(chan bool, 1)
 		msg := ApprovalRequestMsg{
-			Ctx:     ctx,
-			Request: req,
-			ReplyCh: replyCh,
+			Generation: generation,
+			Ctx:        ctx,
+			Request:    req,
+			ReplyCh:    replyCh,
 		}
 		if send != nil {
+			if lc.shuttingDown.Load() {
+				return false, nil
+			}
 			send(msg)
 		}
 		select {
@@ -418,8 +478,16 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case ModelsRefreshedMsg:
 		m.refreshingModels = false
+		if ev.Version != m.modelCatalogVersion {
+			// Provider config changed while this refresh was in flight; discard
+			// the stale catalog and refresh again with the current config.
+			return m, m.refreshModelsCmd(false)
+		}
 		m.applyModelsRefresh(ev)
 		return m, nil
+
+	case connectDetectedMsg:
+		return m.handleConnectDetected(ev)
 
 	case modelsRefreshTickMsg:
 		if m.opts.RefreshModels == nil {
@@ -428,11 +496,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Batch(m.refreshModelsCmd(false), m.modelsRefreshTickCmd())
 
 	case ApprovalRequestMsg:
-		if ev.Ctx != nil && ev.Ctx.Err() != nil {
-			select {
-			case ev.ReplyCh <- false:
-			default:
-			}
+		if m.isShuttingDown() ||
+			(ev.Generation != 0 && ev.Generation != m.activeGeneration) ||
+			(ev.Ctx != nil && ev.Ctx.Err() != nil) {
+			denyApproval(ev.ReplyCh)
 			return m, nil
 		}
 		m.approvalQueue = append(m.approvalQueue, ApprovalPrompt{
@@ -445,20 +512,40 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case AgentEventMsg:
+		if m.isShuttingDown() || (ev.Generation != 0 && ev.Generation != m.activeGeneration) {
+			return m, nil
+		}
 		m.promoteDrainedQueued()
 		m.handleAgentEvent(ev.Event)
 		m.refreshViewport(true)
 		return m, nil
 
 	case AgentRunDoneMsg:
+		if ev.Generation != 0 && ev.Generation != m.activeGeneration {
+			return m, nil
+		}
+		m.activeGeneration = 0
 		m.agentRunning = false
 		m.cancelRun = nil
 		m.runStartedAt = time.Time{}
+		m.clearPendingApprovals()
 		m.finishRunningBlocks()
+		if ev.Err == nil && m.runThinkingRequested && !m.runThinkingReceived && m.runTextReceived {
+			m.appendNotice("Thinking text was not provided by the model or provider for this response. The selected level does not guarantee visible thinking.", false)
+		}
 		m.promoteDrainedQueued()
 		m.syncPromptQueueVisuals()
 		if ev.Err != nil && ev.Err != context.Canceled {
-			m.appendNotice("Agent error: "+ev.Err.Error(), true)
+			var verifyErr *agent.VerificationError
+			if errors.As(ev.Err, &verifyErr) {
+				msg := verifyErr.Error()
+				if msg != "" {
+					msg = strings.ToUpper(msg[:1]) + msg[1:]
+				}
+				m.appendNotice(msg, true)
+			} else {
+				m.appendNotice("Agent error: "+ev.Err.Error(), true)
+			}
 		}
 		startedFollowUp := false
 		if ev.Err == nil {
@@ -469,6 +556,17 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.spinnerTickCmd()
 		}
 		return m, nil
+
+	case slashCommandDoneMsg:
+		if ev.Generation != 0 && ev.Generation != m.activeGeneration {
+			return m, nil
+		}
+		m.activeGeneration = 0
+		m.commandRunning = false
+		m.commandName = ""
+		m.commandCancel = nil
+		m.clearPendingApprovals()
+		return m, m.applySlashActionOutcome(ev.Outcome, ev.Err)
 
 	case spinnerTickMsg:
 		if !m.agentRunning {
@@ -483,7 +581,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 
 	var cmd tea.Cmd
-	if m.pickerKind == PickerNone {
+	if m.pickerKind == PickerNone && m.connectForm == nil {
 		m.input, cmd = m.input.Update(msg)
 		m.updateAutocomplete()
 	}
@@ -501,6 +599,13 @@ func (m *Model) handleKeyMsg(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, tea.Quit
 		}
 		m.lastCtrlC = now
+		if m.connectForm != nil {
+			m.connectForm = nil
+			m.connectDetecting = false
+			m.appendNotice("Provider setup canceled.", false)
+			m.refreshViewport(true)
+			return m, nil
+		}
 		if m.pickerKind != PickerNone {
 			m.closeActivePicker(false)
 			m.appendNotice("Press Ctrl+C again within 2s to exit Apollo.", false)
@@ -519,6 +624,10 @@ func (m *Model) handleKeyMsg(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 	// Reset double-Ctrl+C timer on any other key.
 	m.lastCtrlC = time.Time{}
 
+	if m.connectForm != nil {
+		return m.handleConnectKey(key)
+	}
+
 	// Handle active modal picker first.
 	if m.pickerKind != PickerNone {
 		return m.handlePickerKey(key)
@@ -531,9 +640,13 @@ func (m *Model) handleKeyMsg(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.clearAutocomplete()
 			return m, nil
 		}
-		if m.agentRunning {
+		if m.agentRunning || m.commandRunning {
 			m.cancelActiveRun()
-			m.appendNotice("Stopping active stream/tool...", false)
+			if m.agentRunning {
+				m.appendNotice("Stopping active stream/tool...", false)
+			} else {
+				m.appendNotice("Canceling "+nonEmptyOr(m.commandName, "command")+"...", false)
+			}
 			m.refreshViewport(true)
 		}
 		return m, nil
@@ -556,6 +669,11 @@ func (m *Model) handleKeyMsg(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case key.Type == tea.KeyCtrlO || key.String() == "ctrl+o":
 		m.toggleLatestCollapsible()
 		m.refreshViewport(true)
+		return m, nil
+
+	case key.String() == "alt+o" || key.String() == "alt+O":
+		m.toggleLatestThinking()
+		m.refreshViewport(false)
 		return m, nil
 
 	case key.Type == tea.KeyUp || key.String() == "up":
@@ -888,14 +1006,44 @@ func approvalPreviewText(req tools.ApprovalRequest) string {
 	return text
 }
 
+func denyApproval(ch chan<- bool) {
+	if ch == nil {
+		return
+	}
+	select {
+	case ch <- false:
+	default:
+	}
+}
+
 func (m *Model) resolvePendingApprovals(approved bool) {
 	for _, ap := range m.approvalQueue {
+		if ap.ReplyCh == nil {
+			continue
+		}
 		select {
 		case ap.ReplyCh <- approved:
 		default:
 		}
 	}
 	m.approvalQueue = nil
+}
+
+// clearPendingApprovals denies and removes stale approval requests when an
+// agent run or async command ends, including cancellation while a prompt is open.
+func (m *Model) clearPendingApprovals() {
+	hadPending := len(m.approvalQueue) > 0
+	wasApprovalPicker := m.pickerKind == PickerApproval
+	m.resolvePendingApprovals(false)
+	if wasApprovalPicker {
+		m.pickerKind = PickerNone
+		m.pickerItems = nil
+		m.pickerCursor = 0
+		m.pendingAdmin = false
+	}
+	if hadPending || wasApprovalPicker {
+		m.refreshViewport(false)
+	}
 }
 
 func (m *Model) openModelPicker() tea.Cmd {
@@ -928,15 +1076,18 @@ func (m *Model) refreshModelsCmd(manual bool) tea.Cmd {
 	m.refreshingModels = true
 	activeProvider := m.activeProvider
 	activeModel := m.activeModel
+	cfg := m.opts.Config
+	version := m.modelCatalogVersion
 	refresh := m.opts.RefreshModels
 	ctx := m.parentContext()
 	return func() tea.Msg {
-		models, windows, err := refresh(ctx, activeProvider, activeModel)
+		models, windows, err := refresh(ctx, cfg, activeProvider, activeModel)
 		return ModelsRefreshedMsg{
 			Models:         models,
 			ContextWindows: windows,
 			Err:            err,
 			Manual:         manual,
+			Version:        version,
 		}
 	}
 }
@@ -947,7 +1098,7 @@ func (m *Model) modelsRefreshTickCmd() tea.Cmd {
 	}
 	interval := m.opts.ModelRefreshInterval
 	if interval <= 0 {
-		interval = 5 * time.Minute
+		interval = time.Minute
 	}
 	return tea.Tick(interval, func(time.Time) tea.Msg {
 		return modelsRefreshTickMsg{}
@@ -974,55 +1125,7 @@ func (m *Model) applyModelsRefresh(ev ModelsRefreshedMsg) {
 	}
 	m.lastModelsRefresh = m.now()
 
-	var added []string
-	if len(ev.Models) > 0 {
-		old := make(map[string]bool, len(m.opts.Models))
-		for _, opt := range m.opts.Models {
-			old[opt.Provider+"\x00"+opt.Model] = true
-		}
-		models := append([]ModelOption(nil), ev.Models...)
-		activePresent := false
-		for _, opt := range models {
-			if opt.Provider == m.activeProvider && opt.Model == m.activeModel {
-				activePresent = true
-				break
-			}
-		}
-		if !activePresent && m.activeModel != "" {
-			ctx := m.opts.Config.EffectiveContextWindow(m.activeModel, 0)
-			models = append(models, ModelOption{
-				Provider:      m.activeProvider,
-				Model:         m.activeModel,
-				Label:         m.activeModel,
-				ContextWindow: ctx,
-			})
-		}
-		newSet := make(map[string]bool, len(models))
-		for _, opt := range models {
-			key := opt.Provider + "\x00" + opt.Model
-			newSet[key] = true
-			if !old[key] {
-				added = append(added, opt.Model)
-			}
-		}
-		m.opts.Models = models
-		if m.pickerKind == PickerModel {
-			selectedProvider, selectedModel := m.activeProvider, m.activeModel
-			if m.pickerCursor >= 0 && m.pickerCursor < len(m.pickerItems) {
-				selectedProvider = m.pickerItems[m.pickerCursor].Provider
-				selectedModel = m.pickerItems[m.pickerCursor].Model
-			}
-			items := modelPickerItems(m)
-			m.openPicker(PickerModel, items, false)
-			for i, item := range items {
-				if item.Model == selectedModel &&
-					(item.Provider == selectedProvider || selectedProvider == "" || item.Provider == "") {
-					m.pickerCursor = i
-					break
-				}
-			}
-		}
-	}
+	added, removed, activeNotice, activeNoticeIsError := m.updateModelCatalog(ev.Models)
 
 	if m.opts.Agent != nil {
 		m.maxContext = m.opts.Agent.EffectiveMaxContextTokens(m.activeModel)
@@ -1037,20 +1140,122 @@ func (m *Model) applyModelsRefresh(ev ModelsRefreshedMsg) {
 		m.appendNotice("Model refresh failed: "+ev.Err.Error(), true)
 	case ev.Manual:
 		m.appendNotice(fmt.Sprintf("Models refreshed: %d available.", len(m.opts.Models)), false)
-	case ev.Err == nil && len(added) > 0:
-		preview := added
-		if len(preview) > 3 {
-			preview = preview[:3]
+	case ev.Err == nil && (len(added) > 0 || len(removed) > 0):
+		var changes []string
+		if len(added) > 0 {
+			preview := added
+			if len(preview) > 3 {
+				preview = preview[:3]
+			}
+			suffix := ""
+			if len(added) > len(preview) {
+				suffix = fmt.Sprintf(", +%d more", len(added)-len(preview))
+			}
+			changes = append(changes, fmt.Sprintf("+%d new: %s%s", len(added), strings.Join(preview, ", "), suffix))
 		}
-		suffix := ""
-		if len(added) > len(preview) {
-			suffix = fmt.Sprintf(", +%d more", len(added)-len(preview))
+		if len(removed) > 0 {
+			preview := removed
+			if len(preview) > 3 {
+				preview = preview[:3]
+			}
+			suffix := ""
+			if len(removed) > len(preview) {
+				suffix = fmt.Sprintf(", +%d more", len(removed)-len(preview))
+			}
+			changes = append(changes, fmt.Sprintf("-%d removed: %s%s", len(removed), strings.Join(preview, ", "), suffix))
 		}
-		m.appendNotice(fmt.Sprintf("Model catalog updated: %d models (+%d new: %s%s).", len(m.opts.Models), len(added), strings.Join(preview, ", "), suffix), false)
+		m.appendNotice(fmt.Sprintf("Model catalog updated: %d models (%s).", len(m.opts.Models), strings.Join(changes, ", ")), false)
+	}
+	if activeNotice != "" {
+		m.appendNotice(activeNotice, activeNoticeIsError)
 	}
 	m.refreshViewport(true)
 }
 
+// updateModelCatalog replaces the picker options with the latest live catalog,
+// reporting added/removed models and switching away from a removed active
+// model. Empty updates leave the current options untouched.
+func (m *Model) updateModelCatalog(models []ModelOption) (added, removed []string, activeNotice string, activeNoticeIsError bool) {
+	if len(models) == 0 {
+		return nil, nil, "", false
+	}
+	oldSet := make(map[string]bool, len(m.opts.Models))
+	for _, opt := range m.opts.Models {
+		oldSet[opt.Provider+"\x00"+opt.Model] = true
+	}
+	models = append([]ModelOption(nil), models...)
+	newSet := make(map[string]bool, len(models))
+	for _, opt := range models {
+		key := opt.Provider + "\x00" + opt.Model
+		newSet[key] = true
+		if !oldSet[key] {
+			added = append(added, opt.Model)
+		}
+	}
+	seenRemoved := make(map[string]bool)
+	for _, opt := range m.opts.Models {
+		key := opt.Provider + "\x00" + opt.Model
+		if !newSet[key] && !seenRemoved[opt.Model] {
+			seenRemoved[opt.Model] = true
+			removed = append(removed, opt.Model)
+		}
+	}
+	m.opts.Models = models
+	activeNotice, activeNoticeIsError = m.reconcileActiveModel(models)
+	if m.pickerKind == PickerModel {
+		selectedProvider, selectedModel := m.activeProvider, m.activeModel
+		if m.pickerCursor >= 0 && m.pickerCursor < len(m.pickerItems) {
+			prevProvider := m.pickerItems[m.pickerCursor].Provider
+			prevModel := m.pickerItems[m.pickerCursor].Model
+			if modelOptionExists(models, prevProvider, prevModel) {
+				selectedProvider, selectedModel = prevProvider, prevModel
+			}
+		}
+		items := modelPickerItems(m)
+		m.openPicker(PickerModel, items, false)
+		for i, item := range items {
+			if item.Model == selectedModel &&
+				(item.Provider == selectedProvider || selectedProvider == "" || item.Provider == "") {
+				m.pickerCursor = i
+				break
+			}
+		}
+	}
+	return added, removed, activeNotice, activeNoticeIsError
+}
+
+func modelOptionExists(models []ModelOption, providerName, model string) bool {
+	for _, opt := range models {
+		if opt.Model != model {
+			continue
+		}
+		if providerName == "" || opt.Provider == "" || opt.Provider == providerName {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Model) reconcileActiveModel(models []ModelOption) (string, bool) {
+	if m.activeModel == "" || len(models) == 0 {
+		return "", false
+	}
+	if modelOptionExists(models, m.activeProvider, m.activeModel) {
+		return "", false
+	}
+	fallback := models[0]
+	for _, opt := range models {
+		if m.activeProvider != "" && opt.Provider == m.activeProvider {
+			fallback = opt
+			break
+		}
+	}
+	previous := m.activeModel
+	if err := m.selectModel(fallback.Provider, fallback.Model); err != nil {
+		return fmt.Sprintf("Active model %s is no longer available; failed to switch: %v", previous, err), true
+	}
+	return fmt.Sprintf("Active model %s is no longer available; switched to %s.", previous, m.activeModel), false
+}
 func (m *Model) applyPickerSelection(item PickerItem) {
 	kind := m.pickerKind
 	m.pickerKind = PickerNone
@@ -1211,10 +1416,37 @@ func (m *Model) openThinkingPicker() {
 func (m *Model) toggleLatestCollapsible() {
 	for i := len(m.blocks) - 1; i >= 0; i-- {
 		if m.blocks[i].Kind == BlockThinking || m.blocks[i].Kind == BlockTool {
+			expand := !m.blocks[i].Expanded
+			for j := range m.blocks {
+				if m.blocks[j].Kind == BlockTool || m.blocks[j].Kind == BlockThinking {
+					m.blocks[j].Expanded = false
+				}
+			}
+			m.blocks[i].Expanded = expand
+			return
+		}
+	}
+}
+
+// toggleLatestThinking remains available even after tool blocks are added.
+func (m *Model) toggleLatestThinking() {
+	for i := len(m.blocks) - 1; i >= 0; i-- {
+		if m.blocks[i].Kind == BlockThinking {
 			m.blocks[i].Expanded = !m.blocks[i].Expanded
 			return
 		}
 	}
+}
+
+func providerErrorHint(err error) string {
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return fmt.Sprintf("DNS lookup failed for %s. Check your network and configured DNS resolver, then retry.", dnsErr.Name)
+	}
+	if err != nil && strings.Contains(err.Error(), "HTTP 504") {
+		return "The provider timed out. Apollo retries the request automatically when safe; if it continues, retry or choose another model. Completed tool changes are not undone."
+	}
+	return ""
 }
 
 func (m *Model) submitInput() (tea.Model, tea.Cmd) {
@@ -1227,6 +1459,11 @@ func (m *Model) submitInput() (tea.Model, tea.Cmd) {
 
 	if strings.HasPrefix(raw, "/") {
 		return m.executeSlashCommand(raw)
+	}
+	if m.connectDetecting {
+		m.appendNotice("Detecting provider models… Press Esc after it finishes or wait a moment.", false)
+		m.refreshViewport(true)
+		return m, nil
 	}
 
 	if m.agentRunning {
@@ -1249,6 +1486,12 @@ func (m *Model) submitInput() (tea.Model, tea.Cmd) {
 				m.refreshViewport(true)
 			}
 		}
+		return m, nil
+	}
+
+	if m.commandRunning {
+		m.appendNotice("A command is still running. Press Esc to cancel it before sending a prompt.", true)
+		m.refreshViewport(true)
 		return m, nil
 	}
 
@@ -1282,6 +1525,11 @@ func (m *Model) spinnerTickCmd() tea.Cmd {
 }
 
 func (m *Model) appendUserBlock(content string) {
+	for i := range m.blocks {
+		if m.blocks[i].Kind == BlockTool || m.blocks[i].Kind == BlockThinking {
+			m.blocks[i].Expanded = false
+		}
+	}
 	m.blocks = append(m.blocks, ChatBlock{
 		ID:        m.newBlockID("u"),
 		Kind:      BlockUser,
@@ -1291,91 +1539,118 @@ func (m *Model) appendUserBlock(content string) {
 	})
 }
 
-func (m *Model) executeSlashCommand(raw string) (tea.Model, tea.Cmd) {
-	if m.slashHandler != nil {
-		out, err := m.slashHandler(m.parentContext(), raw, m)
-		if err != nil {
+// applySlashActionOutcome applies a command result on the UI goroutine. It is
+// shared by synchronous and asynchronous slash command paths.
+func (m *Model) applySlashActionOutcome(out SlashActionOutcome, err error) tea.Cmd {
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			m.appendNotice("Command canceled.", false)
+		} else {
 			m.appendNotice("Command error: "+err.Error(), true)
-			m.refreshViewport(true)
-			return m, nil
-		}
-		if out.ClearChat {
-			m.blocks = nil
-			m.toolBlockByID = make(map[string]int)
-			m.queuedBlockBy = make(map[string]int)
-			m.activeStreamID = ""
-			m.activeThinkID = ""
-			m.resetUsageTracking()
-		}
-		if out.NewSessionID != "" {
-			m.sessionID = out.NewSessionID
-			if out.NewTitle != "" {
-				m.sessionTitle = out.NewTitle
-			}
-		}
-		if out.ReplacePins {
-			m.setPins(out.Pins)
-		}
-		if out.NewMode != "" {
-			m.setPermissionMode(out.NewMode)
-		}
-		if out.NewProvider != "" {
-			m.activeProvider = out.NewProvider
-		}
-		if out.NewModel != "" {
-			m.activeModel = out.NewModel
-			if m.opts.Agent != nil {
-				m.opts.Agent.SetModel(out.NewModel)
-			}
-		}
-		if out.NewThinking != "" {
-			m.setThinkingLevel(out.NewThinking)
-		}
-		if out.MaxTokens > 0 {
-			m.maxContext = out.MaxTokens
-		}
-		if out.UsedTokens > 0 || out.ClearChat {
-			m.usedContext = out.UsedTokens
-		}
-		if out.Notice != "" {
-			m.appendNotice(out.Notice, out.IsError)
-		}
-		var refreshCmd tea.Cmd
-		if out.OpenPicker != PickerNone {
-			m.openPicker(out.OpenPicker, out.PickerItems, out.PendingAdmin)
-			switch out.OpenPicker {
-			case PickerThinking:
-				for i, item := range out.PickerItems {
-					if item.Thinking == m.thinkingLevel {
-						m.pickerCursor = i
-						break
-					}
-				}
-			case PickerModel:
-				for i, item := range out.PickerItems {
-					if item.Model == m.activeModel &&
-						(item.Provider == "" || m.activeProvider == "" || item.Provider == m.activeProvider) {
-						m.pickerCursor = i
-						break
-					}
-				}
-				refreshCmd = m.maybeRefreshModelsCmd()
-			}
-		}
-		if out.RefreshModels {
-			if cmd := m.refreshModelsCmd(true); cmd != nil {
-				m.appendNotice("Refreshing model catalog…", false)
-				refreshCmd = cmd
-			} else {
-				m.appendNotice("Model refresh is not configured or already running.", true)
-			}
 		}
 		m.refreshViewport(true)
-		if out.Quit {
-			m.quitting = true
-			return m, tea.Quit
+		return nil
+	}
+	if out.ClearChat {
+		m.blocks = nil
+		m.toolBlockByID = make(map[string]int)
+		m.queuedBlockBy = make(map[string]int)
+		m.activeStreamID = ""
+		m.activeThinkID = ""
+		m.resetUsageTracking()
+	}
+	if out.NewSessionID != "" {
+		m.sessionID = out.NewSessionID
+		if out.NewTitle != "" {
+			m.sessionTitle = out.NewTitle
 		}
-		return m, refreshCmd
+	}
+	if out.ReplacePins {
+		m.setPins(out.Pins)
+	}
+	if out.NewMode != "" {
+		m.setPermissionMode(out.NewMode)
+	}
+	if out.NewProvider != "" {
+		m.activeProvider = out.NewProvider
+	}
+	if out.NewModel != "" {
+		m.activeModel = out.NewModel
+		if m.opts.Agent != nil {
+			m.opts.Agent.SetModel(out.NewModel)
+		}
+	}
+	if out.NewThinking != "" {
+		m.setThinkingLevel(out.NewThinking)
+	}
+	if out.MaxTokens > 0 {
+		m.maxContext = out.MaxTokens
+	}
+	if out.UsedTokens > 0 || out.ClearChat {
+		m.usedContext = out.UsedTokens
+	}
+	if out.Notice != "" {
+		m.appendNotice(out.Notice, out.IsError)
+	}
+	var refreshCmd tea.Cmd
+	if out.OpenPicker != PickerNone {
+		m.openPicker(out.OpenPicker, out.PickerItems, out.PendingAdmin)
+		switch out.OpenPicker {
+		case PickerThinking:
+			for i, item := range out.PickerItems {
+				if item.Thinking == m.thinkingLevel {
+					m.pickerCursor = i
+					break
+				}
+			}
+		case PickerModel:
+			for i, item := range out.PickerItems {
+				if item.Model == m.activeModel &&
+					(item.Provider == "" || m.activeProvider == "" || item.Provider == m.activeProvider) {
+					m.pickerCursor = i
+					break
+				}
+			}
+			refreshCmd = m.maybeRefreshModelsCmd()
+		}
+	}
+	if out.OpenConnectForm {
+		m.openConnectForm()
+	}
+	if out.PendingConnect != nil {
+		if m.opts.DetectModels == nil {
+			m.appendNotice("Connect failed: model auto-detection is unavailable.", true)
+		} else {
+			m.connectDetecting = true
+			m.appendNotice("Detecting models for provider "+out.PendingConnect.Name+"…", false)
+			refreshCmd = m.startConnectDetection(out.PendingConnect, false)
+		}
+	}
+	if out.RefreshModels {
+		if cmd := m.refreshModelsCmd(true); cmd != nil {
+			if out.Notice == "" && out.PendingConnect == nil {
+				m.appendNotice("Refreshing model catalog…", false)
+			}
+			refreshCmd = cmd
+		} else {
+			m.appendNotice("Model refresh is not configured or already running.", true)
+		}
+	}
+	m.refreshViewport(true)
+	if out.Quit {
+		m.quitting = true
+		return tea.Quit
+	}
+	return refreshCmd
+}
+
+func (m *Model) executeSlashCommand(raw string) (tea.Model, tea.Cmd) {
+	if m.slashHandler != nil {
+		if m.defaultSlashHandler && m.eventSender != nil && isAsyncSlashCommand(raw) {
+			return m.startAsyncSlashCommand(raw)
+		}
+		out, err := m.slashHandler(m.parentContext(), raw, m)
+		return m, m.applySlashActionOutcome(out, err)
 	}
 
 	parts := strings.Fields(raw)
@@ -1389,6 +1664,9 @@ func (m *Model) executeSlashCommand(raw string) (tea.Model, tea.Cmd) {
 		m.activeThinkID = ""
 		m.usedContext = 0
 		m.appendNotice("Started a new session.", false)
+	case "/connect":
+		rest := strings.TrimSpace(strings.TrimPrefix(raw, parts[0]))
+		return m, m.applySlashActionOutcome(cmdConnect(m, rest), nil)
 	case "/model":
 		if len(parts) > 1 && isModelRefreshArg(parts[1]) {
 			if cmd := m.refreshModelsCmd(true); cmd != nil {
@@ -1412,7 +1690,7 @@ func (m *Model) executeSlashCommand(raw string) (tea.Model, tea.Cmd) {
 			m.openPicker(PickerMode, []PickerItem{
 				{ID: "mode-plan", Label: "Plan", Detail: "Read-only planning", Mode: tools.ModePlan},
 				{ID: "mode-normal", Label: "Normal", Detail: "Prompt before mutations", Mode: tools.ModeNormal},
-				{ID: "mode-yolo", Label: "YOLO", Detail: "Auto-allow project edits; guard deletes", Mode: tools.ModeYOLO},
+				{ID: "mode-yolo", Label: "YOLO", Detail: "Auto-allow project file edits; shell asks approval", Mode: tools.ModeYOLO},
 				{ID: "mode-admin", Label: "Admin", Detail: "Unrestricted access", Mode: tools.ModeAdmin},
 			}, false)
 		}
@@ -1520,6 +1798,9 @@ func (m *Model) handleAgentEvent(ev agent.Event) {
 	now := m.now()
 	switch ev.Type {
 	case agent.EventThinkingDelta:
+		if ev.Delta != "" {
+			m.runThinkingReceived = true
+		}
 		if m.activeThinkID == "" {
 			m.activeThinkID = m.newBlockID("th")
 			m.blocks = append(m.blocks, ChatBlock{
@@ -1538,6 +1819,13 @@ func (m *Model) handleAgentEvent(ev agent.Event) {
 		}
 
 	case agent.EventThinkingDone:
+		if ev.Thinking != nil && ev.Thinking.Text != "" {
+			m.runThinkingReceived = true
+			if m.activeThinkID == "" {
+				m.activeThinkID = m.newBlockID("th")
+				m.blocks = append(m.blocks, ChatBlock{ID: m.activeThinkID, Kind: BlockThinking, Title: "Thinking", StartedAt: now})
+			}
+		}
 		if m.activeThinkID != "" {
 			idx := m.findBlockIndex(m.activeThinkID)
 			if idx >= 0 {
@@ -1551,6 +1839,9 @@ func (m *Model) handleAgentEvent(ev agent.Event) {
 		}
 
 	case agent.EventTextDelta:
+		if ev.Delta != "" {
+			m.runTextReceived = true
+		}
 		// Finalize any open thinking block when assistant text starts.
 		if m.activeThinkID != "" {
 			tIdx := m.findBlockIndex(m.activeThinkID)
@@ -1574,6 +1865,9 @@ func (m *Model) handleAgentEvent(ev agent.Event) {
 		if idx >= 0 {
 			m.blocks[idx].Content += ev.Delta
 		}
+
+	case agent.EventToolPreparing:
+		m.appendNotice("Receiving a tool request from the provider; execution has not started yet.", false)
 
 	case agent.EventToolStart:
 		if m.activeStreamID != "" {
@@ -1636,14 +1930,20 @@ func (m *Model) handleAgentEvent(ev agent.Event) {
 		m.appendNotice("Context compacted.", false)
 
 	case agent.EventDiagnostic:
-		text := "Diagnostic"
-		if ev.Kind != "" {
+		text := ev.Summary
+		if text == "" && ev.Kind != "" {
 			text = ev.Kind
 		}
-		if ev.Err != nil {
+		if text == "" {
+			text = "Diagnostic"
+		}
+		if ev.Summary == "" && ev.Err != nil {
 			text += ": " + ev.Err.Error()
 		}
-		m.appendNotice(text, true)
+		if hint := providerErrorHint(ev.Err); hint != "" {
+			text += "\n" + hint
+		}
+		m.appendNotice(text, ev.Kind != "stream_retry")
 
 	case agent.EventVerify:
 		content := ev.Summary
@@ -1659,7 +1959,11 @@ func (m *Model) handleAgentEvent(ev agent.Event) {
 	case agent.EventError:
 		m.finishRunningBlocks()
 		if ev.Err != nil {
-			m.appendNotice("Error: "+ev.Err.Error(), true)
+			text := "Error: " + ev.Err.Error()
+			if hint := providerErrorHint(ev.Err); hint != "" {
+				text += "\n" + hint
+			}
+			m.appendNotice(text, true)
 		}
 	}
 }
@@ -1705,7 +2009,8 @@ func (m *Model) findBlockIndex(id string) int {
 // Bubble Tea through send. It is a no-op when no agent or event sender is
 // configured, the prompt is empty, or a run is already active.
 func (m *Model) StartAgentRun(ctx context.Context, prompt string, send func(tea.Msg)) {
-	if m.opts.Agent == nil || send == nil || strings.TrimSpace(prompt) == "" || m.agentRunning {
+	lc := m.ensureLifecycle()
+	if lc.shuttingDown.Load() || m.opts.Agent == nil || send == nil || strings.TrimSpace(prompt) == "" || m.agentRunning || m.commandRunning {
 		return
 	}
 	if ctx == nil {
@@ -1713,23 +2018,37 @@ func (m *Model) StartAgentRun(ctx context.Context, prompt string, send func(tea.
 	}
 	ag := m.opts.Agent
 	runCtx, cancel := context.WithCancel(ctx)
+	m.generation++
+	gen := m.generation
+	m.activeGeneration = gen
 	m.cancelRun = cancel
 	m.agentRunning = true
+	m.runThinkingRequested = m.thinkingLevel != "" && m.thinkingLevel != provider.ThinkingNone
+	m.runThinkingReceived = false
+	m.runTextReceived = false
 	m.runStartedAt = m.now()
 	m.spinnerFrame = 0
 	// Route tool permission requests through the TUI approval queue.
-	ag.SetApprovalFunc(m.MakeApprovalFunc(send))
+	ag.SetApprovalFunc(m.makeApprovalFunc(send, gen))
 
 	m.maybeUpdateSessionTitle(prompt)
 	m.appendUserBlock(prompt)
 	m.refreshViewport(true)
 
+	lc.activeWG.Add(1)
 	go func() {
+		defer lc.activeWG.Done()
 		defer cancel()
 		finalText, err := ag.Run(runCtx, prompt, func(ev agent.Event) {
-			send(AgentEventMsg{Event: ev})
+			if lc.shuttingDown.Load() {
+				return
+			}
+			send(AgentEventMsg{Generation: gen, Event: ev})
 		})
-		send(AgentRunDoneMsg{FinalText: finalText, Err: err})
+		if lc.shuttingDown.Load() {
+			return
+		}
+		send(AgentRunDoneMsg{Generation: gen, FinalText: finalText, Err: err})
 	}()
 }
 
@@ -1791,6 +2110,9 @@ func (m *Model) flushQueuedAfterRun() bool {
 func (m *Model) cancelActiveRun() {
 	if m.cancelRun != nil {
 		m.cancelRun()
+	}
+	if m.commandCancel != nil {
+		m.commandCancel()
 	}
 }
 
@@ -1948,7 +2270,7 @@ func (m *Model) renderLoadingLine() string {
 		}
 	}
 	return "  " + m.styles.LoadingStyle.Render(fmt.Sprintf(
-		"%s %s is thinking... (%.1fs) [Esc to cancel]",
+		"%s Waiting for %s or preparing the next step... (%.1fs) [Esc to cancel]",
 		frame,
 		m.assistantLabel(),
 		secs,
@@ -2017,9 +2339,9 @@ func (m *Model) renderBlock(blk ChatBlock) string {
 			icon = "◆"
 		}
 		if blk.Running {
-			hint := "[Ctrl+O to expand]"
+			hint := "[Alt+O to expand]"
 			if blk.Expanded {
-				hint = "[Ctrl+O to collapse]"
+				hint = "[Alt+O to collapse]"
 			}
 			line := fmt.Sprintf("%s Thinking... (%.1fs)  %s", icon, secs, hint)
 			if blk.Expanded {
@@ -2036,10 +2358,10 @@ func (m *Model) renderBlock(blk ChatBlock) string {
 			if body == "" {
 				body = "(empty reasoning)"
 			}
-			line := fmt.Sprintf("Thinking (%.1fs)  [Ctrl+O to collapse]\n%s", secs, body)
+			line := fmt.Sprintf("Thinking (%.1fs)  [Alt+O to collapse]\n%s", secs, body)
 			return "  " + m.styles.ThinkingMark.Render(icon) + " " + m.styles.ThinkingStyle.Render(line)
 		}
-		line := fmt.Sprintf("Thinking (%.1fs)  [Ctrl+O to expand]", secs)
+		line := fmt.Sprintf("Thinking (%.1fs)  [Alt+O to expand]", secs)
 		return "  " + m.styles.ThinkingMark.Render(icon) + " " + m.styles.ThinkingStyle.Render(line)
 
 	case BlockTool:
@@ -2061,6 +2383,25 @@ func (m *Model) renderBlock(blk ChatBlock) string {
 		}
 		if blk.Running {
 			frame := spinnerFrames[m.spinnerFrame%len(spinnerFrames)]
+			var args struct {
+				Command  string `json:"command"`
+				Path     string `json:"path"`
+				FilePath string `json:"file_path"`
+			}
+			_ = json.Unmarshal([]byte(blk.Content), &args)
+			if blk.Title == "bash" && args.Command != "" {
+				command := strings.Join(strings.Fields(args.Command), " ")
+				if len([]rune(command)) > 120 {
+					command = string([]rune(command)[:120]) + "…"
+				}
+				summary = "Running command: " + command
+			} else if args.Path != "" || args.FilePath != "" {
+				path := args.Path
+				if path == "" {
+					path = args.FilePath
+				}
+				summary = fmt.Sprintf("Running %s: %s", blk.Title, path)
+			}
 			return "  " + markStyle.Render(frame) + " " + style.Render(summary)
 		}
 		if blk.Expanded {
@@ -2073,7 +2414,20 @@ func (m *Model) renderBlock(blk ChatBlock) string {
 			}
 			return "  " + markStyle.Render("▾") + " " + style.Render(summary+":") + "\n" + indentBlock(detail, "    ")
 		}
-		return "  " + markStyle.Render("✓") + " " + style.Render(summary+"  [Ctrl+O]")
+		line := "  " + markStyle.Render("✓") + " " + style.Render(summary+"  [Ctrl+O]")
+		if blk.Title == "bash" && strings.TrimSpace(blk.Content) != "" {
+			lines := strings.Split(strings.TrimSpace(blk.Content), "\n")
+			if len(lines) > 2 {
+				lines = append(lines[:2], "…")
+			}
+			for i, s := range lines {
+				if len([]rune(s)) > 160 {
+					lines[i] = string([]rune(s)[:160]) + "…"
+				}
+			}
+			line += "\n" + indentBlock(strings.Join(lines, "\n"), "    ")
+		}
+		return line
 
 	case BlockQueued:
 		badge := m.styles.QueuedBadge.Render("[Queued]")
@@ -2153,7 +2507,9 @@ func (m *Model) View() string {
 
 	header := m.renderHeader()
 	var body string
-	if m.pickerKind != PickerNone {
+	if m.connectForm != nil {
+		body = m.renderConnectForm()
+	} else if m.pickerKind != PickerNone {
 		body = m.renderPickerModal()
 	} else {
 		var parts []string
@@ -2317,54 +2673,62 @@ func (m *Model) renderPickerModal() string {
 		}
 	}
 	if m.pickerKind == PickerApproval && len(m.approvalQueue) > 0 {
-		if detail := approvalPreviewText(m.approvalQueue[0].Request); detail != "" {
-			previewLines := strings.Split(detail, "\n")
-			// Header (1) + status (1) + modal border/padding (4) consume 6 rows
-			// outside the modal content; reserve one blank line between each
-			// modal section and two rows for the footer hint.
-			contentLimit := maxInt(m.height-6, 1)
-			lineCount := 1 // heading
-			if showBlank {
-				lineCount++
+		req := m.approvalQueue[0].Request
+		// Header (1) + status (1) + modal border/padding (4) consume 6 rows
+		// outside the modal content; reserve one blank line between each modal
+		// section and two rows for the footer hint.
+		contentLimit := maxInt(m.height-6, 1)
+		lineCount := 1 // heading
+		if showBlank {
+			lineCount++
+		}
+		lineCount += end - start
+		previewGap := 0
+		if showBlank {
+			previewGap = 1
+		}
+		footerLines := 0
+		if showFooter && hint != "" {
+			footerLines = 2
+		}
+		avail := contentLimit - lineCount - footerLines - previewGap
+		if avail >= 1 {
+			detail := approvalPreviewText(req)
+			if detail == "" {
+				// Bash approvals carry the command in Summary only; make the
+				// full command reviewable instead of just the clipped picker row.
+				detail = strings.TrimSpace(req.Summary)
 			}
-			lineCount += end - start
-			previewGap := 0
-			if showBlank {
-				previewGap = 1
+			var previewLines []string
+			if detail != "" {
+				previewLines = strings.Split(detail, "\n")
 			}
-			footerLines := 0
-			if showFooter && hint != "" {
-				footerLines = 2
-			}
-			avail := contentLimit - lineCount - footerLines - previewGap
-			if avail >= 1 {
-				showLines := len(previewLines)
-				truncated := showLines > avail
-				if truncated {
-					// Keep one row for the truncation marker.
-					showLines = avail - 1
-					if showLines < 0 {
-						showLines = 0
-					}
+			showLines := len(previewLines)
+			truncated := showLines > avail
+			if truncated {
+				// Keep one row for the truncation marker.
+				showLines = avail - 1
+				if showLines < 0 {
+					showLines = 0
 				}
-				if showLines > 0 || truncated {
-					if showBlank {
-						b.WriteString("\n\n")
-					} else {
+			}
+			if showLines > 0 || truncated {
+				if showBlank {
+					b.WriteString("\n\n")
+				} else {
+					b.WriteByte('\n')
+				}
+				for i := 0; i < showLines; i++ {
+					if i > 0 {
 						b.WriteByte('\n')
 					}
-					for i := 0; i < showLines; i++ {
-						if i > 0 {
-							b.WriteByte('\n')
-						}
-						b.WriteString(truncateText(strings.TrimRight(previewLines[i], " \t"), innerW))
+					b.WriteString(truncateText(strings.TrimRight(previewLines[i], " \t"), innerW))
+				}
+				if truncated {
+					if showLines > 0 {
+						b.WriteByte('\n')
 					}
-					if truncated {
-						if showLines > 0 {
-							b.WriteByte('\n')
-						}
-						b.WriteString(m.styles.ModalHint.Render(truncateText("… preview truncated", innerW)))
-					}
+					b.WriteString(m.styles.ModalHint.Render(truncateText("… preview truncated", innerW)))
 				}
 			}
 		}

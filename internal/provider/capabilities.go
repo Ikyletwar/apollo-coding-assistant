@@ -73,7 +73,7 @@ func resolvedMaxTokens(req ChatRequest, defaultMax int) int {
 	if maxTokens <= 0 {
 		maxTokens = defaultMax
 	}
-	if req.ThinkingProfile.MaxOutputTokens > 0 && maxTokens > req.ThinkingProfile.MaxOutputTokens {
+	if req.ThinkingProfile.MaxOutputTokens > 0 && (maxTokens <= 0 || maxTokens > req.ThinkingProfile.MaxOutputTokens) {
 		maxTokens = req.ThinkingProfile.MaxOutputTokens
 	}
 	return maxTokens

@@ -43,7 +43,8 @@ type Options struct {
 	ActiveProvider       string
 	ActiveModel          string
 	Models               []ModelOption
-	RefreshModels        func(ctx context.Context, activeProvider, activeModel string) ([]ModelOption, map[string]int, error)
+	RefreshModels        func(ctx context.Context, cfg config.Config, activeProvider, activeModel string) ([]ModelOption, map[string]int, error)
+	DetectModels         func(ctx context.Context, providerName string, p config.Provider) ([]string, error)
 	ModelRefreshInterval time.Duration
 	PermissionMode       tools.PermissionMode
 	ThinkingLevel        provider.ThinkingLevel
@@ -157,21 +158,25 @@ type AutocompleteCandidate struct {
 // --- Bubble Tea Messages (tea.Msg) ---
 
 // AgentEventMsg wraps a streaming or lifecycle event emitted by agent.Agent.Run.
+// Generation fences late events from a completed or canceled run.
 type AgentEventMsg struct {
-	Event agent.Event
+	Generation uint64
+	Event      agent.Event
 }
 
 // AgentRunDoneMsg signals that an active agent.Run invocation has finished.
 type AgentRunDoneMsg struct {
-	FinalText string
-	Err       error
+	Generation uint64
+	FinalText  string
+	Err        error
 }
 
 // ApprovalRequestMsg asks the TUI to present an approval prompt to the user.
 type ApprovalRequestMsg struct {
-	Ctx     context.Context
-	Request tools.ApprovalRequest
-	ReplyCh chan<- bool
+	Generation uint64
+	Ctx        context.Context
+	Request    tools.ApprovalRequest
+	ReplyCh    chan<- bool
 }
 
 // SessionsLoadedMsg carries stored SQLite sessions for the /sessions picker.
@@ -209,6 +214,7 @@ type ModelsRefreshedMsg struct {
 	ContextWindows map[string]int
 	Err            error
 	Manual         bool
+	Version        uint64
 }
 
 // modelsRefreshTickMsg triggers a periodic background provider model refresh.

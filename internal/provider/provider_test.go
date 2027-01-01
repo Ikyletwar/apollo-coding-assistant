@@ -391,6 +391,19 @@ func TestModelCapabilitiesSelectionAndMaxTokenResolution(t *testing.T) {
 		t.Fatalf("chat request max=%d path=%v", gotMax.Load(), gotPath.Load())
 	}
 
+	// A model cap also applies when the request has no explicit maximum.
+	gotMax.Store(0)
+	req.MaxTokens = 0
+	ch, err = p.ChatStream(context.Background(), req)
+	if err != nil {
+		t.Fatalf("ChatStream without explicit maximum: %v", err)
+	}
+	for range ch {
+	}
+	if gotMax.Load() != 123 {
+		t.Fatalf("chat request without explicit maximum: got %d", gotMax.Load())
+	}
+
 	// Explicit responses API selection must route accordingly and honor output cap.
 	gotMax.Store(0)
 	req.API = "responses"

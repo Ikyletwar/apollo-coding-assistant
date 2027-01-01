@@ -168,7 +168,7 @@ func (t *TaskTool) iterationLimit() int {
 func (t *TaskTool) Spec() provider.ToolSpec {
 	return provider.ToolSpec{
 		Name:        "task",
-		Description: "Launch an isolated single-level sub-agent (max depth 1, anti-recursion, max 10 iterations) in \"explore\" (read-only) or \"worker\" (mutating with shared locks/snapshots/mode permissions) mode. Can be called in parallel for independent subtasks.",
+		Description: "Launch an isolated single-level sub-agent only when the user explicitly requests sub-agents, delegation, or parallel agent work; otherwise work independently. Supports \"explore\" (read-only) and \"worker\" (mutating with shared locks/snapshots/mode permissions) modes, max depth 1 and max 10 iterations.",
 		Parameters: json.RawMessage(`{
 			"type": "object",
 			"properties": {
@@ -277,6 +277,7 @@ func (t *TaskTool) Execute(ctx context.Context, sess *SessionContext, args json.
 			if finalText == "" {
 				finalText = "(sub-agent completed with no text output)"
 			}
+			finalText = LimitToolOutput(finalText, DefaultToolOutputTokenLimit)
 			return ExecResult{
 				Output:  finalText,
 				Summary: fmt.Sprintf("Task (%s, %d/%d iters)", subMode, iter, maxIterations),
@@ -394,7 +395,12 @@ func (t *TaskTool) executeToolCallsParallel(
 		return toolImpl.Execute(ctx, childSess, call.Arguments)
 	}, ParallelHooks{})
 	for i, outcome := range outcomes {
-		results[i] = provider.ToolResult{ToolCallID: outcome.Call.ID, Name: outcome.Call.Name, Content: outcome.ExecResult.Output, IsError: outcome.ExecResult.IsError}
+		results[i] = provider.ToolResult{
+			ToolCallID: outcome.Call.ID,
+			Name:       outcome.Call.Name,
+			Content:    LimitToolOutput(outcome.ExecResult.Output, DefaultToolOutputTokenLimit),
+			IsError:    outcome.ExecResult.IsError,
+		}
 	}
 	return results
 }

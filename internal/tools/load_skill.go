@@ -211,6 +211,19 @@ func (r *Registry) SetSubagentModels(defaultModel, subagentModel string) {
 	}
 }
 
+// SetBashSecretValues configures exact environment values that non-admin shell
+// commands must not inherit.
+func (r *Registry) SetBashSecretValues(values []string) {
+	if r == nil {
+		return
+	}
+	if t, ok := r.Get("bash"); ok {
+		if bashTool, ok := t.(*BashTool); ok {
+			bashTool.SetSecretEnvValues(values)
+		}
+	}
+}
+
 // NewDefaultPhase4Registry builds a Registry pre-populated with read_file,
 // write_file, edit_file, grep, glob, and load_skill.
 func NewDefaultPhase4Registry(boundary *Boundary, locks *FileLockMap, globalDir string) (*Registry, error) {

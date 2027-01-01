@@ -45,6 +45,23 @@ func TestApprovalPreviewTextAndBounds(t *testing.T) {
 	}
 }
 
+func TestBusyGuardsBlockBlockingCommands(t *testing.T) {
+	for _, busy := range []*Model{
+		{agentRunning: true},
+		{commandRunning: true},
+	} {
+		if out, _ := cmdUndo(busy, ""); !out.IsError || !strings.Contains(out.Notice, "Cannot undo") {
+			t.Fatalf("undo busy guard failed: %+v", out)
+		}
+		if out, _ := cmdVerify(context.Background(), busy, "true"); !out.IsError || !strings.Contains(out.Notice, "Cannot verify") {
+			t.Fatalf("verify busy guard failed: %+v", out)
+		}
+		if out, _ := cmdInit(context.Background(), busy); !out.IsError || !strings.Contains(out.Notice, "Cannot run /init") {
+			t.Fatalf("init busy guard failed: %+v", out)
+		}
+	}
+}
+
 func TestRestoreTurnSnapshotsPrevalidatesTargets(t *testing.T) {
 	root := t.TempDir()
 	keep := filepath.Join(root, "keep.txt")

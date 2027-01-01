@@ -380,6 +380,7 @@ func (p *OpenAIProvider) readChatCompletionsSSE(ctx context.Context, body io.Rea
 					pt = &pendingTool{}
 					pendingTools[idx] = pt
 					toolOrder = append(toolOrder, idx)
+					sendEvent(ctx, out, StreamEvent{Type: EventToolPreparing})
 				}
 				if tc.ID != "" {
 					pt.id = tc.ID

@@ -35,6 +35,7 @@ type Config struct {
 	TokenBudget          int      `json:"token_budget,omitempty"`
 	PermissionMode       string   `json:"permission_mode,omitempty"`
 	VerifyCommands       []string `json:"verify_commands,omitempty"`
+	VerifyRepairAttempts int      `json:"verify_repair_attempts,omitempty"`
 }
 
 // Provider describes a built-in or custom API endpoint. Type is the adapter
@@ -127,6 +128,26 @@ func (c Config) EffectiveMaxOutputTokens(model string, fallback int) int {
 		return fallback
 	}
 	return 0
+}
+
+// SecretValues returns the non-empty provider API key values loaded from
+// configuration. Callers use these only to prevent accidental inheritance by
+// child processes and diagnostics; the values are never persisted or logged.
+func (c Config) SecretValues() []string {
+	seen := make(map[string]struct{}, len(c.Providers))
+	out := make([]string, 0, len(c.Providers))
+	for _, provider := range c.Providers {
+		key := strings.TrimSpace(provider.APIKey)
+		if key == "" {
+			continue
+		}
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, key)
+	}
+	return out
 }
 
 // Default returns an empty, usable configuration without embedded credentials.

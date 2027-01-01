@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"regexp"
 	"strings"
@@ -26,10 +27,15 @@ const (
 )
 
 // BashTool executes shell commands inside a dedicated process group with
-// timeout bounds, head+tail output truncation, boundary checks, and 4-mode
-// permission enforcement.
+// timeout bounds, head+tail output truncation, and explicit permission checks.
+//
+// Shell commands are privileged: Plan mode disables bash, Normal and YOLO modes
+// require approval for every command, and only Admin mode runs shell commands
+// without confirmation. File tools provide the confined editing path in the
+// non-admin modes.
 type BashTool struct {
-	boundary *Boundary
+	boundary        *Boundary
+	secretEnvValues []string
 }
 
 // NewBashTool creates a BashTool constrained by boundary.
@@ -37,10 +43,20 @@ func NewBashTool(boundary *Boundary) *BashTool {
 	return &BashTool{boundary: boundary}
 }
 
+// SetSecretEnvValues configures exact environment values that must not be
+// inherited by non-admin shell commands (for example provider API keys expanded
+// from the user's environment). Call during tool wiring before execution.
+func (t *BashTool) SetSecretEnvValues(values []string) {
+	if t == nil {
+		return
+	}
+	t.secretEnvValues = append([]string(nil), values...)
+}
+
 func (t *BashTool) Spec() provider.ToolSpec {
 	return provider.ToolSpec{
 		Name:        "bash",
-		Description: "Execute a POSIX shell command with process-group cleanup, default 30s timeout (max 120s), head+tail output truncation above 300 lines, and 4-mode permission guardrails.",
+		Description: "Execute a POSIX shell command with process-group cleanup, default 30s timeout (max 120s), and head+tail output truncation above 300 lines. Disabled in plan mode; requires approval in normal and YOLO modes; unrestricted only in admin mode.",
 		Parameters: json.RawMessage(`{
 			"type": "object",
 			"properties": {
@@ -60,13 +76,40 @@ type bashArgs struct {
 }
 
 func (t *BashTool) Execute(ctx context.Context, sess *SessionContext, args json.RawMessage) (ExecResult, error) {
+	in, cmdStr, canonicalDir, relDir, inside, invalid := t.parseArgs(args)
+	if invalid != nil {
+		return *invalid, nil
+	}
+
+	if err := t.authorizeCommand(ctx, sess, cmdStr, canonicalDir, inside); err != nil {
+		return ExecResult{IsError: true, Output: err.Error()}, nil
+	}
+	return t.runBash(ctx, cmdStr, canonicalDir, relDir, in.TimeoutSec, sess.getMode() != ModeAdmin), nil
+}
+
+// ExecuteTrusted executes an operator-configured command without interactive
+// approval. It is intended for configured verification commands and still
+// enforces timeout bounds, process-group cleanup, output capping, fatal command
+// blocks, and secret environment filtering.
+func (t *BashTool) ExecuteTrusted(ctx context.Context, sess *SessionContext, args json.RawMessage) (ExecResult, error) {
+	in, cmdStr, canonicalDir, relDir, _, invalid := t.parseArgs(args)
+	if invalid != nil {
+		return *invalid, nil
+	}
+	if sess.getMode() != ModeAdmin && isFatalDestructiveCommand(cmdStr) {
+		return ExecResult{IsError: true, Output: fmt.Sprintf("blocked fatal destructive verification command: %s", cmdStr)}, nil
+	}
+	return t.runBash(ctx, cmdStr, canonicalDir, relDir, in.TimeoutSec, true), nil
+}
+
+func (t *BashTool) parseArgs(args json.RawMessage) (bashArgs, string, string, string, bool, *ExecResult) {
 	var in bashArgs
 	if err := json.Unmarshal(args, &in); err != nil {
-		return ExecResult{IsError: true, Output: fmt.Sprintf("invalid arguments for bash: %v", err)}, nil
+		return in, "", "", "", false, &ExecResult{IsError: true, Output: fmt.Sprintf("invalid arguments for bash: %v", err)}
 	}
 	cmdStr := strings.TrimSpace(in.Command)
 	if cmdStr == "" {
-		return ExecResult{IsError: true, Output: "command must not be empty"}, nil
+		return in, "", "", "", false, &ExecResult{IsError: true, Output: "command must not be empty"}
 	}
 
 	workdirArg := strings.TrimSpace(in.Workdir)
@@ -75,14 +118,12 @@ func (t *BashTool) Execute(ctx context.Context, sess *SessionContext, args json.
 	}
 	canonicalDir, relDir, inside, err := t.boundary.Resolve(workdirArg)
 	if err != nil {
-		return ExecResult{IsError: true, Output: err.Error()}, nil
+		return in, "", "", "", false, &ExecResult{IsError: true, Output: err.Error()}
 	}
+	return in, cmdStr, canonicalDir, relDir, inside, nil
+}
 
-	if err := t.authorizeCommand(ctx, sess, cmdStr, canonicalDir, relDir, inside); err != nil {
-		return ExecResult{IsError: true, Output: err.Error()}, nil
-	}
-
-	timeoutSec := in.TimeoutSec
+func (t *BashTool) runBash(ctx context.Context, cmdStr, canonicalDir, relDir string, timeoutSec int, sanitizeEnv bool) ExecResult {
 	if timeoutSec <= 0 {
 		timeoutSec = defaultBashTimeoutSec
 	} else if timeoutSec > maxBashTimeoutSec {
@@ -95,6 +136,9 @@ func (t *BashTool) Execute(ctx context.Context, sess *SessionContext, args json.
 	cmd := exec.Command("sh", "-c", cmdStr)
 	cmd.Dir = canonicalDir
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if sanitizeEnv {
+		cmd.Env = sanitizedEnvironment(t.secretEnvValues)
+	}
 
 	var outBuf cappedBuffer
 	outBuf.maxBytes = maxBashRawBytes
@@ -103,7 +147,7 @@ func (t *BashTool) Execute(ctx context.Context, sess *SessionContext, args json.
 
 	done := make(chan error, 1)
 	if err := cmd.Start(); err != nil {
-		return ExecResult{IsError: true, Output: fmt.Sprintf("start bash command: %v", err)}, nil
+		return ExecResult{IsError: true, Output: fmt.Sprintf("start bash command: %v", err)}
 	}
 
 	pgid := cmd.Process.Pid
@@ -135,14 +179,14 @@ func (t *BashTool) Execute(ctx context.Context, sess *SessionContext, args json.
 		if formatted != "" {
 			msg += "\n\n" + formatted
 		}
-		return ExecResult{IsError: true, Output: msg, Summary: "Canceled " + summary}, nil
+		return ExecResult{IsError: true, Output: msg, Summary: "Canceled " + summary}
 	}
 	if timedOut {
 		msg := fmt.Sprintf("Command timed out after %ds: %s", timeoutSec, cmdStr)
 		if formatted != "" {
 			msg += "\n\n" + formatted
 		}
-		return ExecResult{IsError: true, Output: msg, Summary: "Timed out " + summary}, nil
+		return ExecResult{IsError: true, Output: msg, Summary: "Timed out " + summary}
 	}
 	if runErr != nil {
 		exitCode := -1
@@ -156,7 +200,7 @@ func (t *BashTool) Execute(ctx context.Context, sess *SessionContext, args json.
 		} else {
 			msg += "\n" + runErr.Error()
 		}
-		return ExecResult{IsError: true, Output: msg, Summary: fmt.Sprintf("Failed (exit %d) %s", exitCode, summary)}, nil
+		return ExecResult{IsError: true, Output: msg, Summary: fmt.Sprintf("Failed (exit %d) %s", exitCode, summary)}
 	}
 
 	if formatted == "" {
@@ -165,8 +209,11 @@ func (t *BashTool) Execute(ctx context.Context, sess *SessionContext, args json.
 	return ExecResult{
 		Output:  formatted,
 		Summary: "Ran " + summary,
-		Mutated: !isSafeReadOnlyCommand(cmdStr),
-	}, nil
+		// Shell commands are treated as potentially mutating because command
+		// semantics cannot be classified reliably from their text. This keeps
+		// post-run verification enabled by default.
+		Mutated: true,
+	}
 }
 
 func killProcessGroup(pgid int) {
@@ -176,61 +223,33 @@ func killProcessGroup(pgid int) {
 	_ = syscall.Kill(-pgid, syscall.SIGKILL)
 }
 
-func (t *BashTool) authorizeCommand(ctx context.Context, sess *SessionContext, cmdStr, canonicalDir, relDir string, inside bool) error {
+func (t *BashTool) authorizeCommand(ctx context.Context, sess *SessionContext, cmdStr, canonicalDir string, inside bool) error {
 	mode := sess.getMode()
-	if mode == ModeAdmin {
-		return nil
-	}
-
-	if isFatalDestructiveCommand(cmdStr) {
-		return fmt.Errorf("blocked fatal destructive command in %s mode: %s", mode, cmdStr)
-	}
-
-	isDelete := isDeleteCommand(cmdStr)
-
 	switch mode {
+	case ModeAdmin:
+		return nil
 	case ModePlan:
-		if !inside {
-			return fmt.Errorf("bash outside project root is blocked in plan mode (%s)", canonicalDir)
+		// A shell command cannot be confined to a read-only project boundary by
+		// textual inspection alone. Plan mode uses the dedicated read/search tools.
+		return fmt.Errorf("bash is disabled in plan mode (read-only); use read_file, grep, or glob")
+	case ModeNormal, ModeYOLO:
+		if isFatalDestructiveCommand(cmdStr) {
+			return fmt.Errorf("blocked fatal destructive command in %s mode: %s", mode, cmdStr)
 		}
-		if !isSafeReadOnlyCommand(cmdStr) {
-			return fmt.Errorf("command blocked in plan mode (only safe read-only commands allowed): %s", cmdStr)
-		}
-		return nil
-
-	case ModeYOLO:
-		if !inside {
-			return requestApproval(ctx, sess, ApprovalRequest{
-				Mode:        mode,
-				ToolName:    "bash",
-				Path:        canonicalDir,
-				Summary:     fmt.Sprintf("Run bash outside project root (%s): %s", canonicalDir, cmdStr),
-				Destructive: isDelete,
-			})
-		}
-		if isDelete {
-			return requestApproval(ctx, sess, ApprovalRequest{
-				Mode:        mode,
-				ToolName:    "bash",
-				Path:        canonicalDir,
-				Summary:     fmt.Sprintf("Delete files/directories in %s: %s", relDir, cmdStr),
-				Destructive: true,
-			})
-		}
-		return nil
-
-	default: // ModeNormal
 		outsideNote := ""
 		if !inside {
 			outsideNote = " [OUTSIDE PROJECT ROOT]"
 		}
 		return requestApproval(ctx, sess, ApprovalRequest{
-			Mode:        ModeNormal,
+			Mode:        mode,
 			ToolName:    "bash",
 			Path:        canonicalDir,
 			Summary:     fmt.Sprintf("Execute bash in %s%s: %s", canonicalDir, outsideNote, cmdStr),
-			Destructive: isDelete,
+			Preview:     fmt.Sprintf("Command: %s\nDirectory: %s", cmdStr, canonicalDir),
+			Destructive: isDeleteCommand(cmdStr),
 		})
+	default:
+		return fmt.Errorf("bash blocked in unknown permission mode %q", mode)
 	}
 }
 
@@ -243,7 +262,6 @@ var (
 	deleteCmdRe     = regexp.MustCompile(`(^|[;&|\s])(rm|rmdir|unlink|shred)(\s|$)`)
 	gitDeleteCmdRe  = regexp.MustCompile(`(^|[;&|\s])git\s+(rm|clean)(\s|$)`)
 	findDeleteCmdRe = regexp.MustCompile(`(^|[;&|\s])find(\s+[^\n;|&]*)?\s+-delete(?:\s|$|;|&|\|)`)
-	unsafeFindExec  = regexp.MustCompile(`(^|\s)-exec(dir)?(\s|$)`)
 )
 
 func isFatalDestructiveCommand(cmd string) bool {
@@ -261,42 +279,35 @@ func isDeleteCommand(cmd string) bool {
 		findDeleteCmdRe.MatchString(cmd)
 }
 
-var safeReadOnlyPrefixes = []string{
-	"git status",
-	"git diff",
-	"git log",
-	"git show",
-	"git branch",
-	"ls",
-	"pwd",
-	"cat",
-	"head",
-	"tail",
-	"which",
-	"echo",
-	"wc",
-	"find",
-	"grep",
-	"rg",
-	"go version",
-	"go env",
-	"go list",
-}
-
-func isSafeReadOnlyCommand(cmd string) bool {
-	if strings.ContainsAny(cmd, "><`\n\r") || strings.Contains(cmd, "$(") || strings.Contains(cmd, ";") || strings.Contains(cmd, "&&") || strings.Contains(cmd, "||") || strings.Contains(cmd, "|") {
-		return false
+// sanitizedEnvironment returns the current environment without entries whose
+// exact value matches a configured secret. Matching by value avoids breaking
+// commands that rely on unrelated environment variables while keeping expanded
+// Apollo provider credentials out of non-admin shell children.
+func sanitizedEnvironment(secretValues []string) []string {
+	env := os.Environ()
+	if len(secretValues) == 0 {
+		return env
 	}
-	trimmed := strings.TrimSpace(cmd)
-	if isDeleteCommand(trimmed) || isFatalDestructiveCommand(trimmed) || unsafeFindExec.MatchString(trimmed) {
-		return false
-	}
-	for _, prefix := range safeReadOnlyPrefixes {
-		if trimmed == prefix || strings.HasPrefix(trimmed, prefix+" ") || strings.HasPrefix(trimmed, prefix+"\t") {
-			return true
+	secrets := make(map[string]struct{}, len(secretValues))
+	for _, value := range secretValues {
+		if value != "" {
+			secrets[value] = struct{}{}
 		}
 	}
-	return false
+	if len(secrets) == 0 {
+		return env
+	}
+	filtered := make([]string, 0, len(env))
+	for _, entry := range env {
+		_, value, hasValue := strings.Cut(entry, "=")
+		if hasValue {
+			if _, secret := secrets[value]; secret {
+				continue
+			}
+		}
+		filtered = append(filtered, entry)
+	}
+	return filtered
 }
 
 func formatBashOutput(raw string) string {

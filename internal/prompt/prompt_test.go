@@ -8,6 +8,18 @@ import (
 	"testing"
 )
 
+func TestMainAgentDelegationAndProgressPolicy(t *testing.T) {
+	sp, err := Build(BuildOptions{GlobalConfigDir: t.TempDir(), ProjectRoot: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rule := range []string{"unless the user explicitly requests sub-agents", "main Apollo assistant", "Do not delegate these updates to a sub-agent"} {
+		if !strings.Contains(sp.Full, rule) {
+			t.Errorf("system prompt missing policy %q", rule)
+		}
+	}
+}
+
 func TestBuildHierarchyAndPins(t *testing.T) {
 	globalDir := t.TempDir()
 	projectDir := t.TempDir()

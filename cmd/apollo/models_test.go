@@ -31,8 +31,8 @@ func TestModelCatalogRefreshCachesAndFallsBackOffline(t *testing.T) {
 	cfg.Providers["test"] = config.Provider{Type: "openai", BaseURL: srv.URL + "/v1", APIKey: "secret"}
 	cfg.Models["configured/model"] = config.ThinkingProfile{}
 
-	refresh := newModelCatalogRefresher(cfg, dir)
-	options, windows, err := refresh(context.Background(), "test", "anthropic/claude-opus-5.6")
+	refresh := newModelCatalogRefresher(dir)
+	options, windows, err := refresh(context.Background(), cfg, "test", "anthropic/claude-opus-5.6")
 	if err != nil {
 		t.Fatalf("refresh failed: %v", err)
 	}
@@ -54,8 +54,11 @@ func TestModelCatalogRefreshCachesAndFallsBackOffline(t *testing.T) {
 			foundConfigured = true
 		}
 	}
-	if !foundOpus || !foundConfigured {
-		t.Fatalf("options missing models (opus=%v configured=%v): %+v", foundOpus, foundConfigured, options)
+	if !foundOpus {
+		t.Fatalf("options missing live model opus: %+v", options)
+	}
+	if foundConfigured {
+		t.Fatalf("live catalog is authoritative and must drop stale configured model: %+v", options)
 	}
 
 	cachePath := modelCatalogCachePath(dir)
@@ -74,10 +77,26 @@ func TestModelCatalogRefreshCachesAndFallsBackOffline(t *testing.T) {
 		t.Fatalf("cache missing opus: %s", data)
 	}
 
+	// A live catalog that no longer contains a model removes it immediately.
+	srv.Close()
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"data":[{"id":"anthropic/claude-opus-5.6","context_length":1000000}]}`))
+	}))
+	cfg.Providers["test"] = config.Provider{Type: "openai", BaseURL: srv.URL + "/v1", APIKey: "secret"}
+	options, _, err = refresh(context.Background(), cfg, "test", "anthropic/claude-opus-5.6")
+	if err != nil {
+		t.Fatalf("second refresh failed: %v", err)
+	}
+	for _, opt := range options {
+		if opt.Model == "fresh/model" {
+			t.Fatalf("removed model still present after live refresh: %+v", options)
+		}
+	}
+
 	// Simulate an offline relaunch: live fetch fails, but cached models stay
 	// available and the error signals that the refresh used stale data.
 	srv.Close()
-	options, windows, err = refresh(context.Background(), "test", "anthropic/claude-opus-5.6")
+	options, windows, err = refresh(context.Background(), cfg, "test", "anthropic/claude-opus-5.6")
 	if err == nil {
 		t.Fatal("expected offline refresh to report an error")
 	}

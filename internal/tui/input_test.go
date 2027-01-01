@@ -135,7 +135,7 @@ func TestAssistantUsesModelNameAndShowsLoadingSpinner(t *testing.T) {
 	m.refreshViewport(true)
 	loading := m.View()
 	if !strings.Contains(loading, spinnerFrames[0]) ||
-		!strings.Contains(loading, "openai/gpt-6-luna is thinking...") ||
+		!strings.Contains(loading, "Waiting for openai/gpt-6-luna") ||
 		!strings.Contains(loading, "[Esc to cancel]") {
 		t.Fatalf("expected loading indicator while waiting for model:\n%s", loading)
 	}
@@ -183,13 +183,13 @@ func TestThinkingBlockCanExpandAndCollapseWhileRunning(t *testing.T) {
 	if !strings.Contains(view, "Thinking...") || strings.Contains(view, "reasoning secret") {
 		t.Fatalf("expected collapsed running thinking block:\n%s", view)
 	}
-	if !strings.Contains(view, "[Ctrl+O to expand]") {
+	if !strings.Contains(view, "[Alt+O to expand]") {
 		t.Fatalf("expected expand hint on thinking block:\n%s", view)
 	}
 
 	sendKey(m, tea.KeyMsg{Type: tea.KeyCtrlO})
 	view = m.View()
-	if !strings.Contains(view, "reasoning secret") || !strings.Contains(view, "[Ctrl+O to collapse]") {
+	if !strings.Contains(view, "reasoning secret") || !strings.Contains(view, "[Alt+O to collapse]") {
 		t.Fatalf("expected expanded thinking content:\n%s", view)
 	}
 

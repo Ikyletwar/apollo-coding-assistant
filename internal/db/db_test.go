@@ -138,6 +138,37 @@ func TestMemoryStoreConstraints(t *testing.T) {
 	}
 }
 
+func TestAddStructuredMessagesIsTransactional(t *testing.T) {
+	s, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.CreateSession("s", "title"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`CREATE TRIGGER fail_bad_role BEFORE INSERT ON messages WHEN NEW.content = 'fail' BEGIN SELECT RAISE(ABORT, 'forced failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.AddStructuredMessages("s", 1, []StoredMessage{
+		{Role: "assistant", Content: "ok", Metadata: `{"kind":"provider_message"}`},
+		{Role: "tool", Content: "fail"},
+	})
+	if err == nil {
+		t.Fatal("expected batch insert failure")
+	}
+	if msgs, err := s.Messages("s"); err != nil || len(msgs) != 0 {
+		t.Fatalf("failed batch was not rolled back: msgs=%+v err=%v", msgs, err)
+	}
+	ids, err := s.AddStructuredMessages("s", 1, []StoredMessage{
+		{Role: "assistant", Content: "ok", Metadata: `{"kind":"provider_message"}`},
+		{Role: "tool", Content: "done", Metadata: `{"kind":"provider_message"}`},
+	})
+	if err != nil || len(ids) != 2 || ids[0] >= ids[1] {
+		t.Fatalf("batch insert failed: ids=%v err=%v", ids, err)
+	}
+}
+
 func TestDeleteSessionCleanupTitleAndDeleteAll(t *testing.T) {
 	s, err := Open(":memory:")
 	if err != nil {

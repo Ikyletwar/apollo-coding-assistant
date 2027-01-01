@@ -274,8 +274,9 @@ func TestGrepGlobAndLoadSkill(t *testing.T) {
 }
 
 func TestBashTruncationTimeoutAndProcessGroup(t *testing.T) {
-	_, boundary, locks, _, sess := setupWorkspace(t)
+	_, boundary, locks, _, _ := setupWorkspace(t)
 	bashTool := NewBashTool(boundary)
+	sess := NewSessionContext("s1", 1, ModeAdmin, nil, nil)
 
 	// Head+tail truncation when output > 300 lines
 	cmdArgs := `{"command":"i=1; while [ $i -le 360 ]; do echo LINE_$i; i=$((i+1)); done"}`
@@ -343,33 +344,58 @@ func TestBashTruncationTimeoutAndProcessGroup(t *testing.T) {
 }
 
 func TestBashFourModeGuardrails(t *testing.T) {
-	_, boundary, _, _, _ := setupWorkspace(t)
+	root, boundary, _, _, _ := setupWorkspace(t)
 	outsideDir := t.TempDir()
 	bashTool := NewBashTool(boundary)
+	exec := func(sess *SessionContext, command string, workdir string) ExecResult {
+		t.Helper()
+		payload := map[string]string{"command": command}
+		if workdir != "" {
+			payload["workdir"] = workdir
+		}
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := bashTool.Execute(context.Background(), sess, raw)
+		if err != nil {
+			t.Fatalf("bash execute %q returned error: %v", command, err)
+		}
+		return res
+	}
 
-	// Plan mode: safe read-only allowed, mutating or outside blocked
+	// Plan mode disables shell entirely; read/search tools handle inspection.
 	planSess := NewSessionContext("s1", 1, ModePlan, nil, nil)
-	if res, _ := bashTool.Execute(context.Background(), planSess, json.RawMessage(`{"command":"pwd"}`)); res.IsError {
-		t.Fatalf("expected read-only command allowed in plan mode, got %s", res.Output)
+	for _, command := range []string{
+		"pwd",
+		"touch newfile.txt",
+		"cat /etc/passwd",
+		"git branch should-not-exist",
+		"go env -w GOFLAGS=-mod=mod",
+		"find . -fprint /tmp/apollo-plan-should-not-exist",
+	} {
+		if res := exec(planSess, command, ""); !res.IsError || !strings.Contains(res.Output, "disabled in plan mode") {
+			t.Fatalf("expected plan mode to reject %q, got %+v", command, res)
+		}
 	}
-	if res, _ := bashTool.Execute(context.Background(), planSess, json.RawMessage(`{"command":"touch newfile.txt"}`)); !res.IsError {
-		t.Fatal("expected mutating command blocked in plan mode")
-	}
-	if res, _ := bashTool.Execute(context.Background(), planSess, json.RawMessage(fmt.Sprintf(`{"command":"ls","workdir":%q}`, outsideDir))); !res.IsError {
-		t.Fatal("expected outside workdir blocked in plan mode")
+	if _, err := os.Stat(filepath.Join(root, "newfile.txt")); !os.IsNotExist(err) {
+		t.Fatalf("plan mode command created a file: %v", err)
 	}
 
-	// Normal mode: prompts every command
+	// Normal mode: prompts every command and honors approval.
 	var normalPrompts int
 	normalSess := NewSessionContext("s1", 1, ModeNormal, func(_ context.Context, req ApprovalRequest) (bool, error) {
 		normalPrompts++
+		if req.Mode != ModeNormal || req.ToolName != "bash" {
+			t.Fatalf("unexpected normal approval request: %+v", req)
+		}
 		return true, nil
 	}, nil)
-	if res, _ := bashTool.Execute(context.Background(), normalSess, json.RawMessage(`{"command":"echo ok"}`)); res.IsError || normalPrompts != 1 {
+	if res := exec(normalSess, "echo ok", ""); res.IsError || normalPrompts != 1 {
 		t.Fatalf("expected normal mode to prompt once and succeed, prompts=%d res=%+v", normalPrompts, res)
 	}
 
-	// YOLO mode: auto-allows normal commands in project, prompts on delete or outside workdir, blocks fatal commands
+	// YOLO auto-approves file tools only; shell still requires confirmation.
 	var yoloPrompts int
 	var lastDestructive bool
 	yoloSess := NewSessionContext("s1", 1, ModeYOLO, func(_ context.Context, req ApprovalRequest) (bool, error) {
@@ -377,25 +403,25 @@ func TestBashFourModeGuardrails(t *testing.T) {
 		lastDestructive = req.Destructive
 		return false, nil
 	}, nil)
-	if res, _ := bashTool.Execute(context.Background(), yoloSess, json.RawMessage(`{"command":"echo yolo"}`)); res.IsError || yoloPrompts != 0 {
-		t.Fatalf("expected non-destructive command auto-allowed in YOLO, prompts=%d res=%+v", yoloPrompts, res)
+	if res := exec(yoloSess, "touch should-not-exist.txt", ""); !res.IsError || yoloPrompts != 1 || lastDestructive {
+		t.Fatalf("expected YOLO shell command to prompt and deny safely, prompts=%d dest=%v res=%+v", yoloPrompts, lastDestructive, res)
 	}
-	if res, _ := bashTool.Execute(context.Background(), yoloSess, json.RawMessage(`{"command":"rm -f temp.txt"}`)); !res.IsError || yoloPrompts != 1 || !lastDestructive {
+	if _, err := os.Stat(filepath.Join(root, "should-not-exist.txt")); !os.IsNotExist(err) {
+		t.Fatalf("denied YOLO command created a file: %v", err)
+	}
+	if res := exec(yoloSess, "rm -f temp.txt", ""); !res.IsError || yoloPrompts != 2 || !lastDestructive {
 		t.Fatalf("expected delete command in YOLO to prompt with Destructive=true, prompts=%d dest=%v res=%+v", yoloPrompts, lastDestructive, res)
 	}
-	if res, _ := bashTool.Execute(context.Background(), yoloSess, json.RawMessage(`{"command":"find . -name 'tmp*' -type f -delete   "}`)); !res.IsError || yoloPrompts != 2 || !lastDestructive {
-		t.Fatalf("expected find -delete command in YOLO to prompt with Destructive=true, prompts=%d dest=%v res=%+v", yoloPrompts, lastDestructive, res)
+	if res := exec(yoloSess, "sudo ls", ""); !res.IsError || yoloPrompts != 2 {
+		t.Fatalf("expected fatal command blocked in YOLO without prompting, prompts=%d res=%+v", yoloPrompts, res)
 	}
-	if res, _ := bashTool.Execute(context.Background(), yoloSess, json.RawMessage(`{"command":"sudo ls"}`)); !res.IsError {
-		t.Fatal("expected fatal command blocked in YOLO mode")
-	}
-	if res, _ := bashTool.Execute(context.Background(), yoloSess, json.RawMessage(fmt.Sprintf(`{"command":"pwd","workdir":%q}`, outsideDir))); !res.IsError || yoloPrompts != 3 {
+	if res := exec(yoloSess, "pwd", outsideDir); !res.IsError || yoloPrompts != 3 {
 		t.Fatalf("expected outside workdir in YOLO to prompt, prompts=%d res=%+v", yoloPrompts, res)
 	}
 
-	// Admin mode: bypasses outside workdir & delete confirmation
+	// Admin mode is the explicit unrestricted mode.
 	adminSess := NewSessionContext("s1", 1, ModeAdmin, nil, nil)
-	if res, _ := bashTool.Execute(context.Background(), adminSess, json.RawMessage(fmt.Sprintf(`{"command":"pwd","workdir":%q}`, outsideDir))); res.IsError {
+	if res := exec(adminSess, "pwd", outsideDir); res.IsError {
 		t.Fatalf("expected admin mode to allow outside workdir, got %s", res.Output)
 	}
 }
@@ -519,17 +545,86 @@ func TestReadFileAndSnapshotSizeLimits(t *testing.T) {
 	}
 }
 
-func TestBashMutationClassification(t *testing.T) {
+func TestBashResultsAreConservativelyMarkedMutated(t *testing.T) {
 	_, boundary, _, _, _ := setupWorkspace(t)
 	bash := NewBashTool(boundary)
-	sess := NewSessionContext("s1", 1, ModeYOLO, nil, nil)
+	sess := NewSessionContext("s1", 1, ModeNormal, func(context.Context, ApprovalRequest) (bool, error) {
+		return true, nil
+	}, nil)
 
-	readOnly, err := bash.Execute(context.Background(), sess, json.RawMessage(`{"command":"pwd"}`))
-	if err != nil || readOnly.IsError || readOnly.Mutated {
-		t.Fatalf("read-only command misclassified: err=%v res=%+v", err, readOnly)
+	for _, command := range []string{"pwd", "touch created-by-bash.txt"} {
+		res, err := bash.Execute(context.Background(), sess, json.RawMessage(fmt.Sprintf(`{"command":%q}`, command)))
+		if err != nil || res.IsError || !res.Mutated {
+			t.Fatalf("shell command %q must be treated as potentially mutating: err=%v res=%+v", command, err, res)
+		}
 	}
-	mutating, err := bash.Execute(context.Background(), sess, json.RawMessage(`{"command":"touch created-by-bash.txt"}`))
-	if err != nil || mutating.IsError || !mutating.Mutated {
-		t.Fatalf("mutating command not classified as mutated: err=%v res=%+v", err, mutating)
+}
+
+func TestBashSecretEnvironmentFiltered(t *testing.T) {
+	t.Setenv("APOLLO_TEST_PROVIDER_KEY", "sk-test-secret-value")
+	t.Setenv("APOLLO_TEST_VISIBLE", "visible")
+
+	_, boundary, _, _, _ := setupWorkspace(t)
+	bash := NewBashTool(boundary)
+	bash.SetSecretEnvValues([]string{"sk-test-secret-value"})
+	sess := NewSessionContext("s1", 1, ModeNormal, func(context.Context, ApprovalRequest) (bool, error) {
+		return true, nil
+	}, nil)
+
+	raw, err := json.Marshal(map[string]string{
+		"command": `printf '%s|%s' "${APOLLO_TEST_PROVIDER_KEY:-missing}" "$APOLLO_TEST_VISIBLE"`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := bash.Execute(context.Background(), sess, raw)
+	if err != nil || res.IsError {
+		t.Fatalf("bash execution failed: err=%v res=%+v", err, res)
+	}
+	if res.Output != "missing|visible" {
+		t.Fatalf("secret environment filtering = %q, want %q", res.Output, "missing|visible")
+	}
+}
+
+func TestBashExecuteTrustedSkipsApprovalAndSanitizesEnv(t *testing.T) {
+	t.Setenv("APOLLO_TRUSTED_TEST_KEY", "sk-trusted-secret-value")
+	t.Setenv("APOLLO_TRUSTED_TEST_VISIBLE", "visible")
+
+	_, boundary, _, _, _ := setupWorkspace(t)
+	bash := NewBashTool(boundary)
+	bash.SetSecretEnvValues([]string{"sk-trusted-secret-value"})
+	var prompts int
+	sess := NewSessionContext("s1", 1, ModeNormal, func(context.Context, ApprovalRequest) (bool, error) {
+		prompts++
+		return false, nil
+	}, nil)
+
+	raw, err := json.Marshal(map[string]string{
+		"command": `printf '%s|%s' "${APOLLO_TRUSTED_TEST_KEY:-missing}" "$APOLLO_TRUSTED_TEST_VISIBLE"`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := bash.ExecuteTrusted(context.Background(), sess, raw)
+	if err != nil || res.IsError {
+		t.Fatalf("trusted execution failed: err=%v res=%+v", err, res)
+	}
+	if prompts != 0 {
+		t.Fatalf("trusted execution requested %d approvals, want 0", prompts)
+	}
+	if res.Output != "missing|visible" {
+		t.Fatalf("trusted secret environment filtering = %q, want %q", res.Output, "missing|visible")
+	}
+
+	fatalRaw, _ := json.Marshal(map[string]string{"command": "sudo ls"})
+	fatalRes, err := bash.ExecuteTrusted(context.Background(), sess, fatalRaw)
+	if err != nil || !fatalRes.IsError || prompts != 0 || !strings.Contains(fatalRes.Output, "blocked fatal destructive verification command") {
+		t.Fatalf("trusted fatal command should be blocked without prompt: err=%v prompts=%d res=%+v", err, prompts, fatalRes)
+	}
+
+	// Explicit Execute keeps requiring approval in Normal mode.
+	normalRes, err := bash.Execute(context.Background(), sess, raw)
+	if err != nil || !normalRes.IsError || prompts != 1 || !strings.Contains(normalRes.Output, "denied") {
+		t.Fatalf("normal Execute should prompt and honor denial: err=%v prompts=%d res=%+v", err, prompts, normalRes)
 	}
 }

@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"strings"
 	"sync"
@@ -79,6 +80,100 @@ func waitForRunDone(t *testing.T, m *Model, msgs <-chan tea.Msg) {
 		case <-deadline:
 			t.Fatal("timed out waiting for AgentRunDoneMsg")
 		}
+	}
+}
+
+func TestVerifyCommandIsAsyncAndCanApprove(t *testing.T) {
+	root := t.TempDir()
+	boundary, err := tools.NewBoundary(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg, err := tools.NewDefaultPhase5Registry(boundary, tools.NewFileLockMap(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fp := &captureProvider{}
+	ag := agent.New(agent.Config{
+		Provider:         fp,
+		Registry:         reg,
+		Boundary:         boundary,
+		Queue:            agent.NewPromptQueue(),
+		ActiveModel:      "fake-1",
+		MaxContextTokens: 8000,
+		AppConfig:        config.Default(),
+		PermissionMode:   tools.ModeNormal,
+	})
+	m := NewModel(Options{
+		Agent:            ag,
+		Queue:            agent.NewPromptQueue(),
+		Config:           config.Default(),
+		ActiveModel:      "fake-1",
+		ActiveProvider:   "capture",
+		PermissionMode:   tools.ModeNormal,
+		ThinkingLevel:    provider.ThinkingNone,
+		MaxContextTokens: 8000,
+		ProjectRoot:      root,
+	})
+	sendMsg(m, tea.WindowSizeMsg{Width: 100, Height: 30})
+	msgs := make(chan tea.Msg, 64)
+	m.SetEventSender(func(msg tea.Msg) { msgs <- msg })
+	m.SetRunContext(context.Background())
+
+	// A prior run installs the TUI approval handler on the agent.
+	typeText(m, "hello")
+	m.submitInput()
+	waitForRunDone(t, m, msgs)
+
+	// /verify executes off the Update goroutine and requests approval through
+	// the TUI picker without deadlocking.
+	typeText(m, "/verify printf TUI_VERIFY_OK")
+	returned := make(chan struct{})
+	go func() {
+		m.submitInput()
+		close(returned)
+	}()
+	select {
+	case <-returned:
+	case <-time.After(2 * time.Second):
+		t.Fatal("/verify blocked the UI update goroutine")
+	}
+	if !m.IsRunning() {
+		t.Fatal("expected commandRunning state while /verify runs")
+	}
+
+	deadline := time.After(3 * time.Second)
+	for done := false; !done; {
+		select {
+		case msg := <-msgs:
+			sendMsg(m, msg)
+			if _, ok := msg.(ApprovalRequestMsg); ok {
+				if m.ActivePicker() != PickerApproval {
+					t.Fatalf("expected approval picker for /verify, got %s", m.ActivePicker())
+				}
+				if view := m.View(); !strings.Contains(view, "printf TUI_VERIFY_OK") {
+					t.Fatalf("approval modal does not show verification command:\n%s", view)
+				}
+				sendKey(m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+			}
+			if doneMsg, ok := msg.(slashCommandDoneMsg); ok {
+				if doneMsg.Err != nil {
+					t.Fatalf("verify command error: %v", doneMsg.Err)
+				}
+				if doneMsg.Outcome.IsError || !strings.Contains(doneMsg.Outcome.Notice, "[ok] printf TUI_VERIFY_OK") || !strings.Contains(doneMsg.Outcome.Notice, "TUI_VERIFY_OK") {
+					t.Fatalf("unexpected verify outcome: %+v", doneMsg.Outcome)
+				}
+				done = true
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for async /verify completion")
+		}
+	}
+	if m.IsRunning() {
+		t.Fatal("expected commandRunning cleared after /verify")
+	}
+	if m.ActivePicker() != PickerNone {
+		t.Fatalf("approval picker left open: %s", m.ActivePicker())
 	}
 }
 
@@ -509,5 +604,293 @@ func TestRunValidatesModelAndHonorsCanceledContext(t *testing.T) {
 	)
 	if err == nil {
 		t.Fatal("expected canceled context error from Run")
+	}
+}
+
+// gatedProvider blocks inside ChatStream until release is closed or ctx is
+// done, allowing shutdown tests to observe in-flight agent goroutines.
+type gatedProvider struct {
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (p *gatedProvider) Name() string            { return "gated" }
+func (p *gatedProvider) Vendor() provider.Vendor { return provider.VendorOpenAI }
+
+func (p *gatedProvider) ChatStream(_ context.Context, _ provider.ChatRequest) (<-chan provider.StreamEvent, error) {
+	p.once.Do(func() { close(p.started) })
+	<-p.release
+	ch := make(chan provider.StreamEvent, 1)
+	ch <- provider.StreamEvent{Type: provider.EventTextDelta, Delta: "done"}
+	close(ch)
+	return ch, nil
+}
+
+func TestRunWaitsForTrackedWorkDuringShutdown(t *testing.T) {
+	m := NewModel(Options{ActiveModel: "m"})
+	m.shutdownTimeout = 2 * time.Second
+
+	release := make(chan struct{})
+	lc := m.ensureLifecycle()
+	lc.activeWG.Add(1)
+	go func() {
+		defer lc.activeWG.Done()
+		<-release
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- Run(ctx, m,
+			tea.WithInput(strings.NewReader("")),
+			tea.WithOutput(io.Discard),
+			tea.WithoutRenderer(),
+			tea.WithoutSignalHandler(),
+		)
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-runDone:
+		t.Fatalf("Run returned before tracked work completed: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(release)
+	select {
+	case <-runDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return after tracked work completed")
+	}
+}
+
+func TestRunReportsBoundedShutdownTimeout(t *testing.T) {
+	m := NewModel(Options{ActiveModel: "m"})
+	m.shutdownTimeout = 50 * time.Millisecond
+
+	release := make(chan struct{})
+	defer close(release)
+	lc := m.ensureLifecycle()
+	lc.activeWG.Add(1)
+	go func() {
+		defer lc.activeWG.Done()
+		<-release
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := Run(ctx, m,
+		tea.WithInput(strings.NewReader("")),
+		tea.WithOutput(io.Discard),
+		tea.WithoutRenderer(),
+		tea.WithoutSignalHandler(),
+	)
+	if !errors.Is(err, ErrShutdownTimeout) {
+		t.Fatalf("expected ErrShutdownTimeout, got %v", err)
+	}
+}
+
+func TestShutdownWaitsForAgentRunAndSuppressesLateMessages(t *testing.T) {
+	gp := &gatedProvider{started: make(chan struct{}), release: make(chan struct{})}
+	ag := newTestAgent(gp)
+	m := NewModel(Options{
+		Agent:            ag,
+		Queue:            agent.NewPromptQueue(),
+		ActiveModel:      "fake-1",
+		ActiveProvider:   "gated",
+		PermissionMode:   tools.ModeNormal,
+		ThinkingLevel:    provider.ThinkingNone,
+		MaxContextTokens: 8000,
+	})
+	sendMsg(m, tea.WindowSizeMsg{Width: 100, Height: 30})
+
+	var mu sync.Mutex
+	lateMessages := 0
+	m.SetEventSender(func(msg tea.Msg) {
+		if m.isShuttingDown() {
+			mu.Lock()
+			lateMessages++
+			mu.Unlock()
+		}
+	})
+	m.SetRunContext(context.Background())
+	m.shutdownTimeout = 2 * time.Second
+
+	m.StartAgentRun(context.Background(), "hello", m.eventSender)
+	select {
+	case <-gp.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("agent run did not start")
+	}
+
+	shutdownDone := make(chan error, 1)
+	go func() { shutdownDone <- m.shutdown() }()
+
+	select {
+	case err := <-shutdownDone:
+		t.Fatalf("shutdown returned before agent finished: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(gp.release)
+	select {
+	case err := <-shutdownDone:
+		if err != nil {
+			t.Fatalf("shutdown returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("shutdown did not return after agent finished")
+	}
+
+	mu.Lock()
+	gotLate := lateMessages
+	mu.Unlock()
+	if gotLate != 0 {
+		t.Fatalf("expected no messages sent after shutdown began, got %d", gotLate)
+	}
+
+	// Late events and approvals from a previous generation are ignored/denied.
+	m.ensureLifecycle().shuttingDown.Store(false)
+	m.activeGeneration = 7
+	m.agentRunning = true
+	sendMsg(m, AgentEventMsg{Generation: 6, Event: agent.Event{Type: agent.EventTextDelta, Delta: "stale"}})
+	sendMsg(m, AgentRunDoneMsg{Generation: 6})
+	if !m.agentRunning {
+		t.Fatal("stale run completion cleared active run state")
+	}
+	for _, b := range m.Blocks() {
+		if strings.Contains(b.Content, "stale") {
+			t.Fatalf("stale event was applied: %+v", b)
+		}
+	}
+	reply := make(chan bool, 1)
+	sendMsg(m, ApprovalRequestMsg{Generation: 6, ReplyCh: reply})
+	select {
+	case approved := <-reply:
+		if approved {
+			t.Fatal("stale approval must be denied")
+		}
+	default:
+		t.Fatal("stale approval was not answered")
+	}
+	if m.ActivePicker() == PickerApproval {
+		t.Fatal("stale approval opened picker")
+	}
+	sendMsg(m, AgentRunDoneMsg{Generation: 7})
+	if m.agentRunning {
+		t.Fatal("matching run completion did not clear active state")
+	}
+}
+
+func TestConfiguredVerifyUsesTrustedPathAndPersistentFailureNotice(t *testing.T) {
+	root := t.TempDir()
+	boundary, err := tools.NewBoundary(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg, err := tools.NewDefaultPhase5Registry(boundary, tools.NewFileLockMap(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifyCmd := "printf CONFIGURED_VERIFY_OUTPUT; exit 1"
+	cfg := config.Default()
+	cfg.VerifyCommands = []string{verifyCmd}
+	ag := agent.New(agent.Config{
+		Provider:         &captureProvider{},
+		Registry:         reg,
+		Boundary:         boundary,
+		Queue:            agent.NewPromptQueue(),
+		ActiveModel:      "fake-1",
+		MaxContextTokens: 8000,
+		AppConfig:        cfg,
+		PermissionMode:   tools.ModeNormal,
+	})
+	m := NewModel(Options{
+		Agent:            ag,
+		Queue:            agent.NewPromptQueue(),
+		Config:           cfg,
+		ActiveModel:      "fake-1",
+		ActiveProvider:   "capture",
+		PermissionMode:   tools.ModeNormal,
+		ThinkingLevel:    provider.ThinkingNone,
+		MaxContextTokens: 8000,
+		ProjectRoot:      root,
+	})
+	sendMsg(m, tea.WindowSizeMsg{Width: 100, Height: 30})
+	msgs := make(chan tea.Msg, 64)
+	m.SetEventSender(func(msg tea.Msg) { msgs <- msg })
+	m.SetRunContext(context.Background())
+
+	typeText(m, "/verify")
+	m.submitInput()
+
+	deadline := time.After(3 * time.Second)
+	var doneMsg slashCommandDoneMsg
+	for done := false; !done; {
+		select {
+		case msg := <-msgs:
+			if _, ok := msg.(ApprovalRequestMsg); ok {
+				t.Fatal("configured /verify must not request interactive approval")
+			}
+			sendMsg(m, msg)
+			if got, ok := msg.(slashCommandDoneMsg); ok {
+				doneMsg = got
+				done = true
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for configured /verify completion")
+		}
+	}
+	if doneMsg.Err != nil {
+		t.Fatalf("verify command error: %v", doneMsg.Err)
+	}
+	if !doneMsg.Outcome.IsError || !strings.Contains(doneMsg.Outcome.Notice, "Verification failed") ||
+		!strings.Contains(doneMsg.Outcome.Notice, "CONFIGURED_VERIFY_OUTPUT") {
+		t.Fatalf("unexpected verify outcome: %+v", doneMsg.Outcome)
+	}
+	foundFailureNotice := false
+	for _, block := range m.Blocks() {
+		if block.Kind == BlockError && strings.Contains(block.Content, "Verification failed") &&
+			strings.Contains(block.Content, "CONFIGURED_VERIFY_OUTPUT") {
+			foundFailureNotice = true
+			break
+		}
+	}
+	if !foundFailureNotice {
+		t.Fatalf("expected persistent verification failure notice in blocks: %+v", m.Blocks())
+	}
+}
+
+func TestAgentRunVerificationFailureShowsPersistentNotice(t *testing.T) {
+	m := NewModel(Options{
+		Config:           config.Default(),
+		ActiveProvider:   "capture",
+		ActiveModel:      "fake-1",
+		PermissionMode:   tools.ModeNormal,
+		ThinkingLevel:    provider.ThinkingNone,
+		MaxContextTokens: 8000,
+	})
+	sendMsg(m, tea.WindowSizeMsg{Width: 100, Height: 30})
+	verr := &agent.VerificationError{Report: agent.VerificationReport{
+		Passed: false,
+		Commands: []agent.VerificationCommandResult{{
+			Command: "go test ./...",
+			Passed:  false,
+			Output:  "tests failed",
+		}},
+	}}
+	sendMsg(m, AgentRunDoneMsg{Err: verr})
+	found := false
+	for _, block := range m.Blocks() {
+		if block.Kind == BlockError && strings.Contains(block.Content, "Verification failed: go test ./...") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected persistent verification failure notice, blocks=%+v", m.Blocks())
 	}
 }

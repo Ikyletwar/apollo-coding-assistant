@@ -35,11 +35,12 @@ type Config struct {
 
 	// Runtime safety limits. Zero values select safe defaults (or unlimited
 	// for budgets/timeouts).
-	MaxIterations  int
-	MaxToolCalls   int
-	TokenBudget    int
-	RunTimeout     time.Duration
-	VerifyCommands []string
+	MaxIterations        int
+	MaxToolCalls         int
+	TokenBudget          int
+	RunTimeout           time.Duration
+	VerifyCommands       []string
+	VerifyRepairAttempts int
 }
 
 type EventType string
@@ -49,6 +50,7 @@ const (
 	EventThinkingDelta EventType = "thinking_delta"
 	EventThinkingDone  EventType = "thinking_done"
 	EventToolStart     EventType = "tool_start"
+	EventToolPreparing EventType = "tool_preparing"
 	EventToolEnd       EventType = "tool_end"
 	EventUsage         EventType = "usage"
 	EventCompact       EventType = "compact"
@@ -73,16 +75,17 @@ type Event struct {
 }
 
 type Agent struct {
-	cfg            Config
-	permissionMode tools.PermissionMode
-	systemPrefix   string
-	systemSuffix   string
-	pins           []string
-	messages       []provider.Message
-	tokenCounter   provider.HybridTokenCounter
-	turnCounter    int64
-	lastPersistID  int64
-	mu             sync.Mutex
+	cfg              Config
+	permissionMode   tools.PermissionMode
+	systemPrefix     string
+	systemSuffix     string
+	pins             []string
+	messages         []provider.Message
+	tokenCounter     provider.HybridTokenCounter
+	turnCounter      int64
+	lastPersistID    int64
+	lastVerification *VerificationReport
+	mu               sync.Mutex
 }
 
 func New(cfg Config) *Agent {
@@ -225,6 +228,18 @@ func (a *Agent) SetProvider(p provider.Provider) {
 	a.mu.Unlock()
 }
 
+// SetSecretValues updates exact environment values filtered from non-admin
+// shell child processes (for example after a newly connected provider adds a
+// configuration-held API key while the process is running).
+func (a *Agent) SetSecretValues(values []string) {
+	a.mu.Lock()
+	reg := a.cfg.Registry
+	a.mu.Unlock()
+	if reg != nil {
+		reg.SetBashSecretValues(values)
+	}
+}
+
 // SetApprovalFunc installs the approval handler passed to tool sessions.
 // A nil handler keeps the default-deny safety behavior.
 func (a *Agent) SetApprovalFunc(fn tools.ApprovalFunc) {
@@ -274,6 +289,8 @@ func (a *Agent) NewSession(sessionID string) {
 	a.pins = nil
 	a.turnCounter = 0
 	a.tokenCounter = provider.HybridTokenCounter{}
+	a.lastPersistID = 0
+	a.lastVerification = nil
 	a.mu.Unlock()
 }
 
@@ -281,12 +298,21 @@ func (a *Agent) NewSession(sessionID string) {
 // history, binds it to sessionID, restores pinned notes, and resumes turn
 // numbering after nextTurn.
 func (a *Agent) RestoreSession(sessionID string, messages []provider.Message, pins []string, nextTurn int64) {
+	sessionID = strings.TrimSpace(sessionID)
+	var lastPersistID int64
+	if a.cfg.Store != nil && sessionID != "" {
+		if maxID, err := a.cfg.Store.MaxMessageID(sessionID); err == nil {
+			lastPersistID = maxID
+		}
+	}
 	a.mu.Lock()
-	a.cfg.SessionID = strings.TrimSpace(sessionID)
+	a.cfg.SessionID = sessionID
 	a.messages = cloneMessageSlice(messages)
 	a.pins = append([]string(nil), pins...)
 	a.turnCounter = nextTurn
 	a.tokenCounter = provider.HybridTokenCounter{}
+	a.lastPersistID = lastPersistID
+	a.lastVerification = nil
 	a.mu.Unlock()
 }
 
@@ -323,7 +349,7 @@ func (a *Agent) Complete(ctx context.Context, systemPrompt, userPrompt string) (
 	prov := a.cfg.Provider
 	model := a.cfg.ActiveModel
 	thinkLvl := a.cfg.ThinkingLevel
-	maxTok := a.cfg.MaxTokens
+	maxTok := a.cfg.AppConfig.EffectiveMaxOutputTokens(model, a.cfg.MaxTokens)
 	prof := a.cfg.AppConfig.Models[model]
 	a.mu.Unlock()
 
@@ -437,16 +463,13 @@ func (a *Agent) persistMessage(turn int64, role, content string) error {
 	return err
 }
 
-func (a *Agent) persistStructuredMessage(turn int64, msg provider.Message) error {
-	if a.cfg.Store == nil || a.cfg.SessionID == "" {
-		return nil
-	}
+func storedMessageFromProvider(msg provider.Message) (db.StoredMessage, error) {
 	metaBytes, err := json.Marshal(struct {
 		Kind    string           `json:"kind"`
 		Message provider.Message `json:"message"`
 	}{Kind: "provider_message", Message: msg})
 	if err != nil {
-		return fmt.Errorf("marshal message metadata: %w", err)
+		return db.StoredMessage{}, fmt.Errorf("marshal message metadata: %w", err)
 	}
 	content := msg.Content
 	if msg.Role == provider.RoleTool && content == "" {
@@ -460,65 +483,133 @@ func (a *Agent) persistStructuredMessage(turn int64, msg provider.Message) error
 		}
 		content = strings.Join(parts, "\n")
 	}
-	id, err := a.cfg.Store.AddStructuredMessage(a.cfg.SessionID, turn, string(msg.Role), content, string(metaBytes))
-	if err == nil {
-		a.mu.Lock()
+	return db.StoredMessage{
+		Role:     string(msg.Role),
+		Content:  content,
+		Metadata: string(metaBytes),
+	}, nil
+}
+
+func (a *Agent) persistStructuredMessage(turn int64, msg provider.Message) error {
+	stored, err := storedMessageFromProvider(msg)
+	if err != nil {
+		return err
+	}
+	return a.persistStoredMessages(turn, stored)
+}
+
+// persistStoredMessages writes one or more transcript rows transactionally and
+// updates the high-water mark used by compaction checkpoints.
+func (a *Agent) persistStoredMessages(turn int64, msgs ...db.StoredMessage) error {
+	if a.cfg.Store == nil || a.cfg.SessionID == "" {
+		return nil
+	}
+	ids, err := a.cfg.Store.AddStructuredMessages(a.cfg.SessionID, turn, msgs)
+	if err != nil {
+		return err
+	}
+	a.mu.Lock()
+	for _, id := range ids {
 		if id > a.lastPersistID {
 			a.lastPersistID = id
 		}
-		a.mu.Unlock()
 	}
-	return err
+	a.mu.Unlock()
+	return nil
 }
 
-func (a *Agent) CompactNow(ctx context.Context) (string, error) {
+// persistTurnMessages atomically persists an assistant message together with
+// the tool-result message that answers all of its tool calls.
+func (a *Agent) persistTurnMessages(turn int64, msgs ...provider.Message) error {
+	stored := make([]db.StoredMessage, 0, len(msgs))
+	for _, msg := range msgs {
+		item, err := storedMessageFromProvider(msg)
+		if err != nil {
+			return err
+		}
+		stored = append(stored, item)
+	}
+	return a.persistStoredMessages(turn, stored...)
+}
+
+// placeholderToolMessage builds synthetic error results for tool calls that
+// could not execute (for example because the run was canceled or hit the tool
+// call limit), keeping history protocol-valid.
+func placeholderToolMessage(calls []provider.ToolCall, reason string) provider.Message {
+	results := make([]provider.ToolResult, len(calls))
+	for i, tc := range calls {
+		results[i] = provider.ToolResult{
+			ToolCallID: tc.ID,
+			Name:       tc.Name,
+			Content:    reason,
+			IsError:    true,
+		}
+	}
+	return provider.Message{Role: provider.RoleTool, ToolResults: results}
+}
+
+// compactHistory summarizes msgs and atomically swaps the in-memory history.
+// When a session store is configured, the compacted messages and checkpoint
+// watermark are persisted before the in-memory history is replaced, so a
+// persistence failure leaves the original history intact.
+func (a *Agent) compactHistory(ctx context.Context, msgs []provider.Message) (string, bool, error) {
 	a.mu.Lock()
-	msgs := append([]provider.Message(nil), a.messages...)
-	pins := append([]string(nil), a.pins...)
 	model := a.cfg.ActiveModel
 	sysPrefix := a.systemPrefix
 	sysSuffix := a.systemSuffix
+	pins := append([]string(nil), a.pins...)
 	cm := a.cfg.ContextManager
+	throughID := a.lastPersistID
 	a.mu.Unlock()
-
 	if cm == nil {
-		return "", fmt.Errorf("context manager is not configured")
+		return "", false, fmt.Errorf("context manager is not configured")
 	}
-	compacted, summary, err := cm.Compact(ctx, msgs, pins, model, sysPrefix)
+
+	result, err := cm.Compact(ctx, msgs, model, sysPrefix)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
+	if !result.Compacted {
+		return "", false, nil
+	}
+	compacted := result.Messages
+	summary := result.Summary
 	estTokens := provider.EstimateRequestTokens(provider.ChatRequest{
 		SystemPrefix: sysPrefix,
 		SystemSuffix: formatSuffix(sysSuffix, pins),
 		Messages:     compacted,
 	})
+
 	a.mu.Lock()
-	a.messages = compacted
-	a.tokenCounter.LastContextUsed = estTokens
 	sessionID := a.cfg.SessionID
 	store := a.cfg.Store
-	a.mu.Unlock()
-
 	if store != nil && sessionID != "" {
-		through, maxErr := store.MaxMessageID(sessionID)
-		if maxErr != nil {
-			return summary, fmt.Errorf("compaction checkpoint lookup failed: %w", maxErr)
-		}
 		payload, marshalErr := json.Marshal(compacted)
 		if marshalErr != nil {
-			return summary, fmt.Errorf("compaction checkpoint encode failed: %w", marshalErr)
+			a.mu.Unlock()
+			return summary, true, fmt.Errorf("compaction checkpoint encode failed: %w", marshalErr)
 		}
 		if saveErr := store.SaveCompaction(db.CompactionState{
 			SessionID:        sessionID,
 			Summary:          summary,
-			ThroughMessageID: through,
+			ThroughMessageID: throughID,
 			MessagesJSON:     string(payload),
 		}); saveErr != nil {
-			return summary, fmt.Errorf("compaction checkpoint persistence failed: %w", saveErr)
+			a.mu.Unlock()
+			return summary, true, fmt.Errorf("compaction checkpoint persistence failed: %w", saveErr)
 		}
 	}
-	return summary, nil
+	a.messages = compacted
+	a.tokenCounter.LastContextUsed = estTokens
+	a.mu.Unlock()
+	return summary, true, nil
+}
+
+func (a *Agent) CompactNow(ctx context.Context) (string, bool, error) {
+	a.mu.Lock()
+	msgs := cloneMessageSlice(a.messages)
+	a.mu.Unlock()
+	return a.compactHistory(ctx, msgs)
 }
 
 const (
@@ -612,7 +703,18 @@ func (a *Agent) Run(ctx context.Context, userPrompt string, onEvent func(Event))
 	if len(verifyCommands) == 0 {
 		verifyCommands = append([]string(nil), a.cfg.AppConfig.VerifyCommands...)
 	}
+	repairAttempts := a.cfg.VerifyRepairAttempts
+	if repairAttempts <= 0 {
+		repairAttempts = a.cfg.AppConfig.VerifyRepairAttempts
+	}
+	if repairAttempts < 0 {
+		repairAttempts = 0
+	}
+	if repairAttempts > MaxVerifyRepairAttempts {
+		repairAttempts = MaxVerifyRepairAttempts
+	}
 	a.mu.Unlock()
+	a.clearLastVerification()
 	if prov == nil {
 		err := fmt.Errorf("provider is not configured")
 		emit(Event{Type: EventError, Err: err})
@@ -635,15 +737,8 @@ func (a *Agent) Run(ctx context.Context, userPrompt string, onEvent func(Event))
 	var finalText strings.Builder
 	totalToolCalls := 0
 	mutated := false
-	compactedThisRun := false
 	iterations := 0
-
-	finish := func() (string, error) {
-		if len(verifyCommands) > 0 && mutated && runCtx.Err() == nil {
-			a.runVerification(runCtx, turn, verifyCommands, &finalText, emit)
-		}
-		return finalText.String(), nil
-	}
+	repairsUsed := 0
 
 	for {
 		if err := contextErr(); err != nil {
@@ -663,7 +758,7 @@ func (a *Agent) Run(ctx context.Context, userPrompt string, onEvent func(Event))
 		configuredMaxCtx := a.cfg.MaxContextTokens
 		sysPrefix := a.systemPrefix
 		thinkLvl := a.cfg.ThinkingLevel
-		maxTok := a.cfg.MaxTokens
+		maxTok := a.cfg.AppConfig.EffectiveMaxOutputTokens(model, a.cfg.MaxTokens)
 		lastUsed := a.tokenCounter.LastContextUsed
 		cm := a.cfg.ContextManager
 		currentMsgs := append([]provider.Message(nil), a.messages...)
@@ -694,39 +789,8 @@ func (a *Agent) Run(ctx context.Context, userPrompt string, onEvent func(Event))
 			prof = appCfg.Models[model]
 		}
 
-		// Preflight context estimate covers system prompt, tools and the current
-		// history so a resumed/huge session compacts before hitting a hard error.
-		if cm != nil && !compactedThisRun {
-			preflightReq := provider.ChatRequest{
-				Model:           model,
-				SystemPrefix:    sysPrefix,
-				SystemSuffix:    suffix,
-				Messages:        currentMsgs,
-				Tools:           specs,
-				ThinkingLevel:   thinkLvl,
-				ThinkingProfile: prof,
-				MaxTokens:       maxTok,
-			}
-			estimated := provider.EstimateRequestTokens(preflightReq)
-			pressure := lastUsed
-			if estimated > pressure {
-				pressure = estimated
-			}
-			if cm.ShouldAutoCompact(pressure, maxCtx) {
-				compactedThisRun = true
-				summary, cErr := a.CompactNow(runCtx)
-				if summary != "" {
-					emit(Event{Type: EventCompact, Summary: summary})
-				}
-				if cErr != nil {
-					emit(Event{Type: EventDiagnostic, Kind: "compaction_error", IsError: true, Err: cErr})
-				}
-				a.mu.Lock()
-				currentMsgs = append([]provider.Message(nil), a.messages...)
-				a.mu.Unlock()
-			}
-		}
-
+		// Prune old tool outputs before checking pressure so compaction decisions
+		// use the same history that will actually be sent.
 		if cm != nil {
 			msgTurns := inferMessageTurn(currentMsgs)
 			maxTurn := 0
@@ -745,6 +809,54 @@ func (a *Agent) Run(ctx context.Context, userPrompt string, onEvent func(Event))
 			ThinkingLevel:   thinkLvl,
 			ThinkingProfile: prof,
 			MaxTokens:       maxTok,
+		}
+		reserve := reservedOutputTokens(maxTok, maxCtx)
+		estimated := provider.EstimateRequestTokens(req) + reserve
+		pressure := lastUsed
+		if estimated > pressure {
+			pressure = estimated
+		}
+		// Preflight compaction is repeatable across the run: each request is
+		// re-evaluated, so tool-heavy runs can compact again when pressure grows.
+		compactionTriggered := cm != nil && maxCtx > 0 && cm.ShouldAutoCompact(pressure, maxCtx)
+		if compactionTriggered {
+			a.mu.Lock()
+			compactionInput := cloneMessageSlice(a.messages)
+			a.mu.Unlock()
+			summary, compacted, cErr := a.compactHistory(runCtx, compactionInput)
+			if cErr != nil {
+				emit(Event{Type: EventDiagnostic, Kind: "compaction_error", IsError: true, Err: cErr})
+				err := fmt.Errorf("automatic context compaction failed: %w", cErr)
+				emit(Event{Type: EventError, Err: err})
+				return finalText.String(), err
+			}
+			if compacted {
+				if summary != "" {
+					emit(Event{Type: EventCompact, Summary: summary})
+				}
+				a.mu.Lock()
+				currentMsgs = append([]provider.Message(nil), a.messages...)
+				a.mu.Unlock()
+				req.Messages = currentMsgs
+				estimated = provider.EstimateRequestTokens(req) + reserve
+				pressure = estimated
+			}
+		}
+		if cm != nil && maxCtx > 0 && (estimated > maxCtx || (compactionTriggered && cm.ShouldAutoCompact(pressure, maxCtx))) {
+			prunedMsgs := cm.PruneToolOutputsBeyondRecent(currentMsgs, 2)
+			prunedReq := req
+			prunedReq.Messages = prunedMsgs
+			prunedEstimate := provider.EstimateRequestTokens(prunedReq) + reserve
+			if prunedEstimate < estimated {
+				currentMsgs = prunedMsgs
+				req.Messages = prunedMsgs
+				estimated = prunedEstimate
+			}
+		}
+		if maxCtx > 0 && estimated > maxCtx {
+			err := fmt.Errorf("context window exceeded: estimated %d tokens (including %d output reserve) exceeds limit %d", estimated, reserve, maxCtx)
+			emit(Event{Type: EventError, Err: err})
+			return finalText.String(), err
 		}
 
 		var stepText strings.Builder
@@ -800,6 +912,8 @@ func (a *Agent) Run(ctx context.Context, userPrompt string, onEvent func(Event))
 					if ev.ToolCall != nil {
 						toolCalls = append(toolCalls, *ev.ToolCall)
 					}
+				case provider.EventToolPreparing:
+					emit(Event{Type: EventToolPreparing})
 				case provider.EventUsage:
 					if ev.Usage != nil {
 						cp := *ev.Usage
@@ -880,7 +994,7 @@ func (a *Agent) Run(ctx context.Context, userPrompt string, onEvent func(Event))
 		a.mu.Unlock()
 
 		emit(Event{Type: EventUsage, Usage: &recUsage})
-		if stepText.String() != "" || len(toolCalls) > 0 || len(thinkingBlocks) > 0 {
+		if len(toolCalls) == 0 && (stepText.String() != "" || len(thinkingBlocks) > 0) {
 			reportPersistenceError(a.persistStructuredMessage(turn, assistantMsg))
 		}
 
@@ -888,23 +1002,19 @@ func (a *Agent) Run(ctx context.Context, userPrompt string, onEvent func(Event))
 			totalToolCalls += len(toolCalls)
 			if totalToolCalls > maxToolCalls {
 				err := fmt.Errorf("maximum tool calls limit (%d) exceeded", maxToolCalls)
-				// Keep history valid even when aborting before execution.
-				for _, tc := range toolCalls {
-					a.mu.Lock()
-					a.messages = append(a.messages, provider.Message{
-						Role: provider.RoleTool,
-						ToolResults: []provider.ToolResult{{
-							ToolCallID: tc.ID, Name: tc.Name, Content: err.Error(), IsError: true,
-						}},
-					})
-					a.mu.Unlock()
-				}
+				// Persist placeholder error results with the assistant call so
+				// resumed history remains protocol-valid.
+				toolMsg := placeholderToolMessage(toolCalls, err.Error())
+				a.mu.Lock()
+				a.messages = append(a.messages, toolMsg)
+				a.mu.Unlock()
+				reportPersistenceError(a.persistTurnMessages(turn, assistantMsg, toolMsg))
 				emit(Event{Type: EventError, Err: err})
 				return finalText.String(), err
 			}
 			sess := a.buildSessionContext(turn)
 			var callMutated bool
-			results, callMutated := a.executeToolCallsParallel(runCtx, sess, toolCalls, emit)
+			results, callMutated := a.executeToolCallsParallel(runCtx, sess, toolCalls, emit, toolOutputTokenLimit(maxCtx))
 			if callMutated {
 				mutated = true
 			}
@@ -915,7 +1025,7 @@ func (a *Agent) Run(ctx context.Context, userPrompt string, onEvent func(Event))
 			a.mu.Lock()
 			a.messages = append(a.messages, toolMsg)
 			a.mu.Unlock()
-			reportPersistenceError(a.persistStructuredMessage(turn, toolMsg))
+			reportPersistenceError(a.persistTurnMessages(turn, assistantMsg, toolMsg))
 
 			if ctxErr := contextErr(); ctxErr != nil {
 				return finalText.String(), ctxErr
@@ -943,7 +1053,28 @@ func (a *Agent) Run(ctx context.Context, userPrompt string, onEvent func(Event))
 			}
 			finalText.WriteString(stepText.String())
 		}
-		return finish()
+		if len(verifyCommands) == 0 || !mutated || runCtx.Err() != nil {
+			return finalText.String(), nil
+		}
+		report := a.executeVerification(runCtx, turn, verifyCommands, true, emit)
+		a.setLastVerification(report)
+		if report.Passed {
+			appendVerificationReport(&finalText, report)
+			return finalText.String(), nil
+		}
+		if repairsUsed < repairAttempts && runCtx.Err() == nil {
+			repairsUsed++
+			repairMsg := provider.Message{Role: provider.RoleUser, Content: formatVerificationRepairPrompt(report)}
+			a.mu.Lock()
+			a.messages = append(a.messages, repairMsg)
+			a.mu.Unlock()
+			reportPersistenceError(a.persistStructuredMessage(turn, repairMsg))
+			continue
+		}
+		appendVerificationReport(&finalText, report)
+		err := &VerificationError{Report: report}
+		emit(Event{Type: EventError, Err: err})
+		return finalText.String(), err
 	}
 }
 
@@ -951,105 +1082,12 @@ func errorsIsCanceled(err error) bool {
 	return err == context.Canceled
 }
 
-// VerifyNow executes the supplied verification commands through the
-// registered bash tool using the current session permission mode and returns a
-// concrete command-by-command report.
-func (a *Agent) VerifyNow(ctx context.Context, commands []string) (string, bool, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	var bash tools.Tool
-	if a.cfg.Registry != nil {
-		if impl, ok := a.cfg.Registry.Get("bash"); ok {
-			bash = impl
-		}
-	}
-	if bash == nil {
-		return "", true, fmt.Errorf("bash tool is not registered")
-	}
-	a.mu.Lock()
-	turn := a.turnCounter
-	if turn <= 0 {
-		turn = 1
-	}
-	a.mu.Unlock()
-	sess := a.buildSessionContext(turn)
-	var b strings.Builder
-	failed := false
-	for _, raw := range commands {
-		cmdText := strings.TrimSpace(raw)
-		if cmdText == "" {
-			continue
-		}
-		args, _ := json.Marshal(map[string]string{"command": cmdText})
-		res, err := bash.Execute(ctx, sess, args)
-		if err != nil {
-			res = tools.ExecResult{IsError: true, Output: err.Error()}
-		}
-		status := "ok"
-		if res.IsError {
-			status = "failed"
-			failed = true
-		}
-		fmt.Fprintf(&b, "[%s] %s\n", status, cmdText)
-		if strings.TrimSpace(res.Output) != "" {
-			for _, line := range strings.Split(strings.TrimRight(res.Output, "\n"), "\n") {
-				fmt.Fprintf(&b, "  %s\n", line)
-			}
-		}
-	}
-	return strings.TrimSpace(b.String()), failed, nil
-}
-
-func (a *Agent) runVerification(ctx context.Context, turn int64, commands []string, finalText *strings.Builder, emit func(Event)) {
-	var bash tools.Tool
-	if a.cfg.Registry != nil {
-		if impl, ok := a.cfg.Registry.Get("bash"); ok {
-			bash = impl
-		}
-	}
-	sess := a.buildSessionContext(turn)
-	var report strings.Builder
-	report.WriteString("\n\nVerification Results:\n")
-	for _, cmdText := range commands {
-		cmdText = strings.TrimSpace(cmdText)
-		if cmdText == "" {
-			continue
-		}
-		if ctx.Err() != nil {
-			return
-		}
-		var res tools.ExecResult
-		if bash == nil {
-			res = tools.ExecResult{IsError: true, Output: "verification failed: bash tool is not registered"}
-		} else {
-			args, _ := json.Marshal(map[string]string{"command": cmdText})
-			out, err := bash.Execute(ctx, sess, args)
-			if err != nil {
-				out = tools.ExecResult{IsError: true, Output: err.Error()}
-			}
-			res = out
-		}
-		status := "ok"
-		if res.IsError {
-			status = "failed"
-		}
-		emit(Event{Type: EventVerify, Summary: fmt.Sprintf("%s: %s", status, cmdText), Output: res.Output, IsError: res.IsError})
-		fmt.Fprintf(&report, "- [%s] %s\n", status, cmdText)
-		if strings.TrimSpace(res.Output) != "" {
-			for _, line := range strings.Split(strings.TrimRight(res.Output, "\n"), "\n") {
-				fmt.Fprintf(&report, "    %s\n", line)
-			}
-		}
-	}
-	finalText.WriteString(report.String())
-}
-
 func (a *Agent) executeToolCallsParallel(
 	ctx context.Context,
 	sess *tools.SessionContext,
 	calls []provider.ToolCall,
 	emit func(Event),
+	maxOutputTokens int,
 ) ([]provider.ToolResult, bool) {
 	outcomes := tools.ExecuteToolCallsParallel(ctx, calls, a.cfg.AppConfig.MaxParallelToolCalls, func(ctx context.Context, call provider.ToolCall) (tools.ExecResult, error) {
 		if a.cfg.Registry == nil {
@@ -1074,12 +1112,52 @@ func (a *Agent) executeToolCallsParallel(
 	mutated := false
 	for i, outcome := range outcomes {
 		res := outcome.ExecResult
-		results[i] = provider.ToolResult{ToolCallID: outcome.Call.ID, Name: outcome.Call.Name, Content: res.Output, IsError: res.IsError}
+		results[i] = provider.ToolResult{
+			ToolCallID: outcome.Call.ID,
+			Name:       outcome.Call.Name,
+			Content:    tools.LimitToolOutput(res.Output, maxOutputTokens),
+			IsError:    res.IsError,
+		}
 		if res.Mutated || strings.TrimSpace(res.MutatedPath) != "" {
 			mutated = true
 		}
 	}
 	return results, mutated
+}
+
+// toolOutputTokenLimit derives a per-result token cap from the active context
+// window. A single result may use at most one third of the window and never
+// more than the configured default cap.
+func toolOutputTokenLimit(maxContext int) int {
+	limit := tools.DefaultToolOutputTokenLimit
+	if maxContext > 0 {
+		third := maxContext / 3
+		if third > 0 && third < limit {
+			limit = third
+		}
+	}
+	return limit
+}
+
+// reservedOutputTokens is the output allowance included in preflight context
+// checks. Configured output limits are honored; otherwise a conservative default
+// is used, clamped for very small synthetic/custom windows.
+func reservedOutputTokens(maxTokens, maxContext int) int {
+	if maxTokens > 0 {
+		return maxTokens
+	}
+	const defaultReserve = 8192
+	if maxContext <= 0 {
+		return defaultReserve
+	}
+	reserve := defaultReserve
+	if quarter := maxContext / 4; reserve > quarter {
+		reserve = quarter
+	}
+	if reserve < 1 {
+		reserve = 1
+	}
+	return reserve
 }
 
 func (a *Agent) drainQueuedPrompts(turn int64, reportErr func(error)) []QueuedPrompt {

@@ -36,6 +36,7 @@ func DefaultSlashCommands() []SlashCommandMeta {
 		{Name: "/reload", Usage: "/reload", Description: "Reload instruction files and skills"},
 		{Name: "/verify", Usage: "/verify [command]", Description: "Run configured verification commands"},
 		{Name: "/mcp", Usage: "/mcp [list|tools [server]]", Description: "List MCP servers or available tools"},
+		{Name: "/connect", Usage: "/connect", Description: "Add a custom OpenAI- or Anthropic-compatible provider"},
 		{Name: "/setup", Usage: "/setup", Description: "Configure provider and API settings"},
 		{Name: "/sessions", Usage: "/sessions [id|delete <id>|delete-all]", Description: "Resume, delete one, or delete all saved SQLite sessions"},
 		{Name: "/new", Usage: "/new", Description: "Start a fresh session (alias /clear)"},

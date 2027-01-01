@@ -77,6 +77,7 @@ func TestConfigRuntimeLimitsPermissionModeAndModelCapabilities(t *testing.T) {
   "model": "m",
   "permission_mode": "plan",
   "verify_commands": ["go test ./..."],
+  "verify_repair_attempts": 2,
   "max_iterations": 12,
   "max_tool_calls": 34,
   "run_timeout_sec": 90,
@@ -93,7 +94,7 @@ func TestConfigRuntimeLimitsPermissionModeAndModelCapabilities(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.PermissionMode != "plan" || len(cfg.VerifyCommands) != 1 || cfg.MaxIterations != 12 || cfg.MaxToolCalls != 34 || cfg.RunTimeoutSec != 90 || cfg.TokenBudget != 50000 {
+	if cfg.PermissionMode != "plan" || len(cfg.VerifyCommands) != 1 || cfg.VerifyRepairAttempts != 2 || cfg.MaxIterations != 12 || cfg.MaxToolCalls != 34 || cfg.RunTimeoutSec != 90 || cfg.TokenBudget != 50000 {
 		t.Fatalf("runtime config not loaded: %+v", cfg)
 	}
 	if cfg.MCPServers["srv"].ConnectTimeoutSec != 3 {

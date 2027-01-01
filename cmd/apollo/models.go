@@ -213,17 +213,25 @@ func buildModelOptionsFromCatalogs(cfg config.Config, activeProvider, activeMode
 			models = append(models, m)
 		}
 		contextByModel := make(map[string]int)
-		for _, entry := range catalogs[prov] {
-			addModel(entry.ID)
-			if entry.ContextWindow > 0 {
-				contextByModel[strings.TrimSpace(entry.ID)] = entry.ContextWindow
+		catalog := catalogs[prov]
+		if len(catalog) > 0 {
+			// A live/cached provider catalog is authoritative: models that the
+			// provider no longer returns disappear from the picker.
+			for _, entry := range catalog {
+				addModel(entry.ID)
+				if entry.ContextWindow > 0 {
+					contextByModel[strings.TrimSpace(entry.ID)] = entry.ContextWindow
+				}
 			}
-		}
-		for _, m := range configuredModels {
-			addModel(m)
-		}
-		if prov == activeProvider {
-			addModel(activeModel)
+		} else {
+			// Offline/unfetched fallback: keep configured profiles and the
+			// active model selectable until a live catalog is available.
+			for _, m := range configuredModels {
+				addModel(m)
+			}
+			if prov == activeProvider {
+				addModel(activeModel)
+			}
 		}
 		sort.Strings(models)
 		for _, model := range models {
@@ -250,18 +258,18 @@ func buildModelOptionsFromCatalogs(cfg config.Config, activeProvider, activeMode
 // newModelCatalogRefresher builds a callback used by the TUI to refresh all
 // configured providers in the background. Successful responses are cached so
 // new models remain visible even when a later launch is offline.
-func newModelCatalogRefresher(cfg config.Config, globalDir string) func(ctx context.Context, activeProvider, activeModel string) ([]tui.ModelOption, map[string]int, error) {
+func newModelCatalogRefresher(globalDir string) func(ctx context.Context, cfg config.Config, activeProvider, activeModel string) ([]tui.ModelOption, map[string]int, error) {
 	cachePath := modelCatalogCachePath(globalDir)
-	providers := make(map[string]config.Provider, len(cfg.Providers))
-	for name, provider := range cfg.Providers {
-		providers[name] = provider
-	}
-	return func(ctx context.Context, activeProvider, activeModel string) ([]tui.ModelOption, map[string]int, error) {
+	return func(ctx context.Context, cfg config.Config, activeProvider, activeModel string) ([]tui.ModelOption, map[string]int, error) {
 		if ctx == nil {
 			ctx = context.Background()
 		}
 		cache := loadModelCatalogCache(cachePath)
 		catalogs := catalogsFromModelCache(cache)
+		providers := make(map[string]config.Provider, len(cfg.Providers))
+		for name, provider := range cfg.Providers {
+			providers[name] = provider
+		}
 		if len(providers) == 0 {
 			options := buildModelOptionsFromCatalogs(cfg, activeProvider, activeModel, catalogs)
 			return options, flattenCatalogContextWindows(catalogs), nil
