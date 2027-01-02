@@ -124,6 +124,7 @@ type ThinkingProfile struct {
 	ContextWindow     int      `json:"context_window,omitempty"`
 	MaxOutputTokens   int      `json:"max_output_tokens,omitempty"`
 	API               string   `json:"api,omitempty"`
+	MaxTokensField    string   `json:"max_tokens_field,omitempty"`
 	SupportsTools     *bool    `json:"supports_tools,omitempty"`
 	SupportsStreaming *bool    `json:"supports_streaming,omitempty"`
 }

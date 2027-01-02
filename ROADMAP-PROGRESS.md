@@ -56,15 +56,15 @@ Source audit: `/home/nihongo/.opencode/plan/apollo-production-audit-roadmap.md`
   - Scope: satu pemilik retry (utamakan HTTP provider; agent hanya recovery stream aman tanpa output dengan total attempt budget bersama); timeout connect/header/idle/run configurable dengan default aman; hormati `Retry-After` dan cap delay; jangan retry non-idempotent setelah partial/unknown; SSE idle watchdog.
   - Accept: 503 persisten maksimal sejumlah configured attempts (bukan 12); response hang batal sesuai timeout; `Retry-After` dihormati; cancellation bersih.
   - Test: httptest hitung attempt/hang body, stream retry agent, race.
-- [x] **APO-P1-05 — Bounded subprocess shutdown (bash + MCP)** — 2027-01-02; bounded `WaitDelay`, process-group kill, pipe close on teardown, and bounded shutdown tests/current tests pass. Commit: `fix: bound subprocess shutdown`.
+- [x] **APO-P1-05 — Bounded subprocess shutdown (bash + MCP)** — 2027-01-02; `e415f02` plus regression; WaitDelay, process-group kill, pipe close, bounded teardown.
   - Scope: `Cmd.WaitDelay`, tutup/abaikan pipe saat cancel, process-group kill juga di MCP Close, bounded wait fallback, output timeout best-effort.
   - Accept: `setsid`/background child yang pegang stdout kembali dalam waktu terbatas; tidak ada orphan process group; MCP Close membunuh child; output normal tidak berubah.
   - Test: proses Unix dengan marker/ps (skip OS unsupported), unit test konfigurasi WaitDelay.
-- [ ] **APO-P1-06 — MCP safety, output bounds, approval transparency**
+- [~] **APO-P1-06 — MCP safety, output bounds, approval transparency** — Bagian keamanan operasional blocked; bagian batas ukuran/output dapat dikerjakan. Tidak boleh ditandai selesai penuh.
   - Scope: truncation token-aware + UTF-8 safe; cap jumlah tool/schema/description bytes; approval tampilkan argumen/preview ter-redaksi; klasifikasi server/tool trusted/untrusted dan approval eksplisit untuk side-effect untrusted walau YOLO (atau allowlist config); env minimal untuk stdio server tanpa provider keys; kill process group saat Close; stderr bounded + redacted; list-changed refresh atau dokumentasikan cache TTL.
   - Accept: response 4MB terpotong sesuai limit; approval redacted + wajib untuk untrusted side-effect; env child tanpa provider key; schema/tool count capped; close kill group; UTF-8 invalid fixed.
   - Test: response besar, non-ASCII, schema malformed, process tree, approval capture.
-- [ ] **APO-P1-07 — Provider wire compatibility dan usage correctness**
+- [x] **APO-P1-07 — Provider wire compatibility dan usage correctness** — 2027-01-02; pending commit; config-aware OpenAI max token field, Anthropic thinking ceiling, fixture wire tests.
   - Scope: encoding max token capability/config-aware (`max_completion_tokens` untuk official OpenAI reasoning bila perlu, tetap `max_tokens` untuk compatible provider); clamp thinking budget Anthropic ke min valid dan `max_output - reserved`; wire max_tokens hormati limit model/profile kecuali minimum API terdokumentasi; jangan naikkan diam-diam melebihi configured max tanpa justifikasi; usage sesuai semantics provider (fixture-tested, tanpa double count thinking/cache); replay reasoning item Responses API bila fixture/live butuh; capability fixture + klasifikasi error.
   - Accept: fixture test assert field wire eksak OpenAI chat/responses + Anthropic; thinking max tidak melebihi ceiling; total usage cocok fixture; test provider lama tetap lulus.
   - Test: httptest assert body request, unit budget/usage.

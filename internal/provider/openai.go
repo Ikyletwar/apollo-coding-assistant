@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/apollo-cli/apollo/internal/config"
@@ -103,14 +104,15 @@ func shouldUseResponsesEndpoint(model string) bool {
 }
 
 type openAIChatRequest struct {
-	Model           string              `json:"model"`
-	Messages        []openAIChatMessage `json:"messages"`
-	Tools           []openAIChatTool    `json:"tools,omitempty"`
-	Stream          bool                `json:"stream"`
-	StreamOptions   *openAIStreamOpts   `json:"stream_options,omitempty"`
-	MaxTokens       int                 `json:"max_tokens,omitempty"`
-	Temperature     *float64            `json:"temperature,omitempty"`
-	ReasoningEffort string              `json:"reasoning_effort,omitempty"`
+	Model               string              `json:"model"`
+	Messages            []openAIChatMessage `json:"messages"`
+	Tools               []openAIChatTool    `json:"tools,omitempty"`
+	Stream              bool                `json:"stream"`
+	StreamOptions       *openAIStreamOpts   `json:"stream_options,omitempty"`
+	MaxTokens           int                 `json:"max_tokens,omitempty"`
+	MaxCompletionTokens int                 `json:"max_completion_tokens,omitempty"`
+	Temperature         *float64            `json:"temperature,omitempty"`
+	ReasoningEffort     string              `json:"reasoning_effort,omitempty"`
 }
 
 type openAIStreamOpts struct {
@@ -223,6 +225,16 @@ func (p *OpenAIProvider) streamChatCompletions(ctx context.Context, req ChatRequ
 	}
 	if thinking.Supported && thinking.Level != ThinkingNone && thinking.ReasoningEffort != "" {
 		payload.ReasoningEffort = thinking.ReasoningEffort
+	}
+	field := req.ThinkingProfile.MaxTokensField
+	if field != "" && field != "max_tokens" && field != "max_completion_tokens" {
+		return nil, fmt.Errorf("unsupported max_tokens_field %q", field)
+	}
+	base, _ := url.Parse(p.baseURL)
+	model := strings.ToLower(req.Model)
+	reasoningModel := strings.HasPrefix(model, "o1") || strings.HasPrefix(model, "o3") || strings.HasPrefix(model, "o4") || strings.HasPrefix(model, "gpt-5")
+	if field == "max_completion_tokens" || (field == "" && base != nil && base.Hostname() == "api.openai.com" && reasoningModel) {
+		payload.MaxCompletionTokens, payload.MaxTokens = payload.MaxTokens, 0
 	}
 
 	bodyBytes, err := json.Marshal(payload)

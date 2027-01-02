@@ -248,12 +248,12 @@ func (p *AnthropicProvider) ChatStream(ctx context.Context, req ChatRequest) (<-
 	}
 
 	if thinking.Supported && thinking.Level != ThinkingNone && thinking.BudgetTokens > 0 {
-		if wire.MaxTokens <= thinking.BudgetTokens {
-			wire.MaxTokens = thinking.BudgetTokens + 4096
+		if wire.MaxTokens <= 1024 {
+			return nil, fmt.Errorf("Anthropic extended thinking requires max_tokens greater than 1024; got %d", wire.MaxTokens)
 		}
 		wire.Thinking = &anthropicThinkingConfig{
 			Type:         "enabled",
-			BudgetTokens: thinking.BudgetTokens,
+			BudgetTokens: min(max(1024, thinking.BudgetTokens), wire.MaxTokens-1),
 		}
 		// Anthropic requires temperature to be unset (or 1) when extended thinking is active.
 		wire.Temperature = nil

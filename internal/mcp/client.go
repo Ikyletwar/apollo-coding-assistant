@@ -694,9 +694,11 @@ func (s *serverSession) teardown(err error) {
 	s.mu.Lock()
 	s.generation++
 	stdin := s.stdin
+	stdout := s.stdout
 	cmd := s.cmd
 	procDone := s.procDone
 	s.stdin = nil
+	s.stdout = nil
 	s.cmd = nil
 	s.procDone = nil
 	s.readDone = nil
@@ -705,6 +707,9 @@ func (s *serverSession) teardown(err error) {
 	s.pendingFailLocked(err)
 	s.mu.Unlock()
 
+	if stdout != nil {
+		_ = stdout.Close()
+	}
 	if stdin != nil {
 		_ = stdin.Close()
 	}
