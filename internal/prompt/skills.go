@@ -17,7 +17,13 @@ const (
 	MaxSkillBodyBytes = 128 * 1024
 	// MaxSkillResourceBytes bounds a single resource loaded via LoadSkillResource.
 	MaxSkillResourceBytes = 64 * 1024
-	maxSkillResources     = 50
+	// MaxSkillDefinitionBytes bounds each SKILL.md read before parsing so giant
+	// skill files cannot cause unbounded memory or I/O.
+	MaxSkillDefinitionBytes = 256 * 1024
+	// MaxSkillIndexBytes bounds each optional SKILLS.md manifest read.
+	MaxSkillIndexBytes   = 256 * 1024
+	maxSkillResources    = 50
+	maxSkillIndexEntries = 500
 )
 
 // SkillResource describes a progressive-disclosure file bundled beside SKILL.md.
@@ -119,14 +125,14 @@ func DiscoverSkillsReport(globalDir, projectRoot string) (SkillDiscoveryReport, 
 				report.Warnings = append(report.Warnings, fmt.Sprintf("skipped unsafe skill path: %s", skillPath))
 				continue
 			}
-			data, err := os.ReadFile(fileCanon)
+			raw, _, err := readFileBounded(fileCanon, MaxSkillDefinitionBytes)
 			if err != nil {
 				if !os.IsNotExist(err) {
 					report.Warnings = append(report.Warnings, fmt.Sprintf("skipped unreadable skill %s: %v", skillPath, err))
 				}
 				continue
 			}
-			meta, _, err := parseSkillMarkdown(string(data), name)
+			meta, _, err := parseSkillMarkdown(raw, name)
 			if err != nil {
 				report.Warnings = append(report.Warnings, fmt.Sprintf("skipped malformed skill %s: %v", skillPath, err))
 				continue
@@ -173,7 +179,7 @@ func DiscoverSkillsReport(globalDir, projectRoot string) (SkillDiscoveryReport, 
 		)
 	}
 	for _, idx := range indexes {
-		data, err := os.ReadFile(idx.path)
+		rawIndex, _, err := readFileBounded(idx.path, MaxSkillIndexBytes)
 		if err != nil {
 			if os.IsNotExist(err) {
 				continue
@@ -181,7 +187,7 @@ func DiscoverSkillsReport(globalDir, projectRoot string) (SkillDiscoveryReport, 
 			report.Warnings = append(report.Warnings, fmt.Sprintf("skipped unreadable skill index %s: %v", idx.path, err))
 			continue
 		}
-		entries := parseSkillsIndex(string(data))
+		entries := parseSkillsIndex(rawIndex)
 		for _, ent := range entries {
 			if err := validateSkillName(ent.Name); err != nil {
 				report.Warnings = append(report.Warnings, fmt.Sprintf("%s: invalid skill entry %q: %v", idx.path, ent.Name, err))
@@ -212,12 +218,12 @@ func DiscoverSkillsReport(globalDir, projectRoot string) (SkillDiscoveryReport, 
 					report.Warnings = append(report.Warnings, fmt.Sprintf("%s: skipped skill path outside scope: %s", idx.path, ent.Target))
 					continue
 				}
-				raw, readErr := os.ReadFile(fileCanon)
+				raw, _, readErr := readFileBounded(fileCanon, MaxSkillDefinitionBytes)
 				if readErr != nil {
 					report.Warnings = append(report.Warnings, fmt.Sprintf("%s: skipped unreadable skill %s: %v", idx.path, ent.Target, readErr))
 					continue
 				}
-				parsed, _, parseErr := parseSkillMarkdown(string(raw), ent.Name)
+				parsed, _, parseErr := parseSkillMarkdown(raw, ent.Name)
 				if parseErr != nil {
 					report.Warnings = append(report.Warnings, fmt.Sprintf("%s: skipped malformed skill %s: %v", idx.path, ent.Target, parseErr))
 					continue
@@ -231,7 +237,7 @@ func DiscoverSkillsReport(globalDir, projectRoot string) (SkillDiscoveryReport, 
 					parsed.Name = ent.Name
 				}
 				if ent.Description != "" {
-					parsed.Description = ent.Description
+					parsed.Description = truncateRunes(strings.Join(strings.Fields(ent.Description), " "), maxSkillDescriptionChars)
 				}
 				parsed.Path = fileCanon
 				parsed.BaseDir = filepath.Dir(fileCanon)
@@ -242,7 +248,7 @@ func DiscoverSkillsReport(globalDir, projectRoot string) (SkillDiscoveryReport, 
 			}
 			if found {
 				if ent.Description != "" {
-					meta.Description = ent.Description
+					meta.Description = truncateRunes(strings.Join(strings.Fields(ent.Description), " "), maxSkillDescriptionChars)
 				}
 				register(meta)
 				continue
@@ -257,19 +263,19 @@ func DiscoverSkillsReport(globalDir, projectRoot string) (SkillDiscoveryReport, 
 				report.Warnings = append(report.Warnings, fmt.Sprintf("%s: skipped unsafe or unresolved skill entry %q", idx.path, ent.Name))
 				continue
 			}
-			raw, readErr := os.ReadFile(fileCanon)
+			raw, _, readErr := readFileBounded(fileCanon, MaxSkillDefinitionBytes)
 			if readErr != nil {
 				report.Warnings = append(report.Warnings, fmt.Sprintf("%s: skipped unresolved skill entry %q", idx.path, ent.Name))
 				continue
 			}
-			parsed, _, parseErr := parseSkillMarkdown(string(raw), ent.Name)
+			parsed, _, parseErr := parseSkillMarkdown(raw, ent.Name)
 			if parseErr != nil {
 				report.Warnings = append(report.Warnings, fmt.Sprintf("%s: skipped malformed skill %s: %v", idx.path, candidate, parseErr))
 				continue
 			}
 			if parsed.Description == "" || ent.Description != "" {
 				if ent.Description != "" {
-					parsed.Description = ent.Description
+					parsed.Description = truncateRunes(strings.Join(strings.Fields(ent.Description), " "), maxSkillDescriptionChars)
 				}
 			}
 			parsed.Name = ent.Name
@@ -348,6 +354,9 @@ func parseSkillsIndex(raw string) []skillIndexEntry {
 		}
 		if ent.Name != "" {
 			out = append(out, ent)
+			if len(out) >= maxSkillIndexEntries {
+				break
+			}
 		}
 	}
 	return out
@@ -405,11 +414,11 @@ func LoadSkill(globalDir, projectRoot, name string) (Skill, error) {
 				return Skill{}, fmt.Errorf("skill %s path escapes its skill directory", target)
 			}
 		}
-		data, err := os.ReadFile(m.Path)
+		raw, _, err := readFileBounded(m.Path, MaxSkillDefinitionBytes)
 		if err != nil {
 			return Skill{}, fmt.Errorf("read skill %s: %w", target, err)
 		}
-		_, body, err := parseSkillMarkdown(string(data), m.Name)
+		_, body, err := parseSkillMarkdown(raw, m.Name)
 		if err != nil {
 			return Skill{}, err
 		}
@@ -682,6 +691,7 @@ func parseSkillMarkdown(raw, fallbackName string) (SkillMeta, string, error) {
 	}
 	// Normalize multi-line descriptions for one-line prompt index entries.
 	meta.Description = strings.Join(strings.Fields(meta.Description), " ")
+	meta.Description = truncateRunes(meta.Description, maxSkillDescriptionChars)
 	return meta, body, nil
 }
 
@@ -880,10 +890,7 @@ func firstNonEmptyLine(s string) string {
 	for _, line := range strings.Split(s, "\n") {
 		t := strings.TrimSpace(strings.TrimLeft(line, "#"))
 		if t != "" {
-			if len(t) > 140 {
-				return t[:137] + "..."
-			}
-			return t
+			return truncateRunes(t, 140)
 		}
 	}
 	return ""

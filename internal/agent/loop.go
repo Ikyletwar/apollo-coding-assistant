@@ -87,6 +87,7 @@ type Agent struct {
 	turnCounter      int64
 	lastPersistID    int64
 	lastVerification *VerificationReport
+	secretValues     []string
 	mu               sync.Mutex
 }
 
@@ -119,9 +120,11 @@ func New(cfg Config) *Agent {
 	// Initialize inherited sub-agent context from the parent configuration so
 	// children share harness/instruction authority and model/limit settings
 	// even before any reload or model switch occurs.
+	secrets := cfg.AppConfig.SecretValues()
 	if reg := cfg.Registry; reg != nil {
 		reg.SetSubagentPrompt(cfg.SystemPrefix, cfg.SystemSuffix)
 		reg.SetSubagentModels(cfg.ActiveModel, cfg.AppConfig.SubagentModel)
+		reg.SetBashSecretValues(secrets)
 		maxIter := cfg.MaxIterations
 		if maxIter <= 0 {
 			maxIter = cfg.AppConfig.MaxIterations
@@ -135,6 +138,7 @@ func New(cfg Config) *Agent {
 		permissionMode: mode,
 		systemPrefix:   cfg.SystemPrefix,
 		systemSuffix:   cfg.SystemSuffix,
+		secretValues:   secrets,
 	}
 }
 
@@ -279,14 +283,29 @@ func (a *Agent) SelectModel(ref provider.ModelRef, p provider.Provider) error {
 }
 
 // SetSecretValues updates exact environment values filtered from non-admin
-// shell child processes (for example after a newly connected provider adds a
-// configuration-held API key while the process is running).
+// shell child processes and redacted from approval previews (for example after
+// a newly connected provider adds a configuration-held API key while the
+// process is running).
 func (a *Agent) SetSecretValues(values []string) {
+	if a == nil {
+		return
+	}
+	cleaned := make([]string, 0, len(values))
+	seen := make(map[string]bool, len(values))
+	for _, value := range values {
+		value = strings.TrimSpace(value)
+		if value == "" || seen[value] {
+			continue
+		}
+		seen[value] = true
+		cleaned = append(cleaned, value)
+	}
 	a.mu.Lock()
+	a.secretValues = cleaned
 	reg := a.cfg.Registry
 	a.mu.Unlock()
 	if reg != nil {
-		reg.SetBashSecretValues(values)
+		reg.SetBashSecretValues(cleaned)
 	}
 }
 
@@ -477,14 +496,17 @@ func (a *Agent) Messages() []provider.Message {
 func (a *Agent) buildSessionContext(turn int64) *tools.SessionContext {
 	a.mu.Lock()
 	approve := a.cfg.Approve
+	secrets := append([]string(nil), a.secretValues...)
 	a.mu.Unlock()
-	return tools.NewSessionContext(
+	sess := tools.NewSessionContext(
 		a.cfg.SessionID,
 		turn,
 		a.currentPermissionMode(),
 		approve,
 		a.cfg.Store,
 	)
+	sess.SetSecretValues(secrets)
+	return sess
 }
 
 func formatSuffix(baseSuffix string, pins []string) string {
@@ -1192,7 +1214,7 @@ func (a *Agent) executeToolCallsParallel(
 		results[i] = provider.ToolResult{
 			ToolCallID: outcome.Call.ID,
 			Name:       outcome.Call.Name,
-			Content:    tools.LimitToolOutput(res.Output, maxOutputTokens),
+			Content:    tools.LimitToolOutput(tools.FrameUntrustedToolOutput(outcome.Call.Name, res.Output), maxOutputTokens),
 			IsError:    res.IsError,
 		}
 		if res.Mutated || strings.TrimSpace(res.MutatedPath) != "" {

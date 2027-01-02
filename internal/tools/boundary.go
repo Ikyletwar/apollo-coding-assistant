@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/apollo-cli/apollo/internal/db"
+	"github.com/apollo-cli/apollo/internal/redact"
 )
 
 // Boundary enforces project-root containment and provides safe atomic writes
@@ -186,6 +187,11 @@ func requestApproval(ctx context.Context, sess *SessionContext, req ApprovalRequ
 	if sess == nil || sess.Approve == nil {
 		return fmt.Errorf("approval required for %s (%s), but no approval handler is configured", req.ToolName, req.Path)
 	}
+	secrets := sess.getSecretValues()
+	req.Path = redact.Text(req.Path, secrets)
+	req.Summary = redact.Text(req.Summary, secrets)
+	req.Preview = redact.Text(req.Preview, secrets)
+	req.Diff = redact.Text(req.Diff, secrets)
 	ok, err := sess.Approve(ctx, req)
 	if err != nil {
 		return fmt.Errorf("approval prompt failed: %w", err)

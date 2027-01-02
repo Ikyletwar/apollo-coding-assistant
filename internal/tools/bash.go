@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/apollo-cli/apollo/internal/provider"
+	"github.com/apollo-cli/apollo/internal/redact"
 )
 
 const (
@@ -281,30 +282,29 @@ func isDeleteCommand(cmd string) bool {
 }
 
 // sanitizedEnvironment returns the current environment without entries whose
-// exact value matches a configured secret. Matching by value avoids breaking
-// commands that rely on unrelated environment variables while keeping expanded
-// Apollo provider credentials out of non-admin shell children.
+// exact value matches a configured secret or whose name looks credential-like.
+// Name-based filtering protects keys injected into the process after startup,
+// while value matching avoids breaking commands that rely on unrelated
+// environment variables while keeping expanded Apollo credentials out.
 func sanitizedEnvironment(secretValues []string) []string {
 	env := os.Environ()
-	if len(secretValues) == 0 {
-		return env
-	}
 	secrets := make(map[string]struct{}, len(secretValues))
 	for _, value := range secretValues {
+		value = strings.TrimSpace(value)
 		if value != "" {
 			secrets[value] = struct{}{}
 		}
 	}
-	if len(secrets) == 0 {
-		return env
-	}
 	filtered := make([]string, 0, len(env))
 	for _, entry := range env {
-		_, value, hasValue := strings.Cut(entry, "=")
+		key, value, hasValue := strings.Cut(entry, "=")
 		if hasValue {
 			if _, secret := secrets[value]; secret {
 				continue
 			}
+		}
+		if redact.EnvKey(key) {
+			continue
 		}
 		filtered = append(filtered, entry)
 	}

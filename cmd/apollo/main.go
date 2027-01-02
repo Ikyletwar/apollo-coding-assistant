@@ -222,9 +222,16 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdinTTY bool, std
 	locks := tools.NewFileLockMap()
 	mcpServers := make([]mcp.ServerConfig, 0, len(cfg.MCPServers))
 	for name, s := range cfg.MCPServers {
-		mcpServers = append(mcpServers, mcp.ServerConfig{Name: name, Transport: mcp.Transport(s.Type), Command: s.Command, Args: s.Args, Env: s.Env, Dir: s.Dir, URL: s.URL, Headers: s.Headers, TimeoutSec: s.TimeoutSec, ConnectTimeoutSec: s.ConnectTimeoutSec, Disabled: s.Disabled, MaxDescLen: s.MaxDescLen})
+		mcpServers = append(mcpServers, mcp.ServerConfig{
+			Name: name, Transport: mcp.Transport(s.Type), Command: s.Command, Args: s.Args,
+			Env: s.Env, PassEnv: s.PassEnv, Dir: s.Dir, URL: s.URL, Headers: s.Headers,
+			TimeoutSec: s.TimeoutSec, ConnectTimeoutSec: s.ConnectTimeoutSec, Disabled: s.Disabled,
+			MaxDescLen: s.MaxDescLen, MaxTools: s.MaxTools, MaxSchemaBytes: s.MaxSchemaBytes,
+			Trusted: s.Trusted, AllowedTools: s.AllowedTools,
+		})
 	}
 	mcpClient := mcp.NewClient(mcpServers, nil)
+	mcpClient.SetSecretEnvValues(cfg.SecretValues())
 	defer mcpClient.Close()
 	providers := map[string]provider.Provider{providerName: prov}
 	for name := range cfg.Providers {

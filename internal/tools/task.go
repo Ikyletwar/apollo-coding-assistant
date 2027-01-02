@@ -325,7 +325,7 @@ func newChildSubagentContext(parent *SessionContext) *SessionContext {
 			reads: make(map[string]FileReadState),
 		}
 	}
-	return &SessionContext{
+	child := &SessionContext{
 		SessionID: parent.SessionID,
 		Turn:      parent.Turn,
 		Mode:      parent.getMode(),
@@ -334,6 +334,8 @@ func newChildSubagentContext(parent *SessionContext) *SessionContext {
 		Depth:     parent.Depth + 1,
 		reads:     make(map[string]FileReadState),
 	}
+	child.SetSecretValues(parent.getSecretValues())
+	return child
 }
 
 func (t *TaskTool) selectSubagentTools(mode SubagentMode) ([]provider.ToolSpec, map[string]Tool) {
@@ -410,7 +412,7 @@ func (t *TaskTool) executeToolCallsParallel(
 		results[i] = provider.ToolResult{
 			ToolCallID: outcome.Call.ID,
 			Name:       outcome.Call.Name,
-			Content:    LimitToolOutput(outcome.ExecResult.Output, DefaultToolOutputTokenLimit),
+			Content:    LimitToolOutput(FrameUntrustedToolOutput(outcome.Call.Name, outcome.ExecResult.Output), DefaultToolOutputTokenLimit),
 			IsError:    outcome.ExecResult.IsError,
 		}
 	}

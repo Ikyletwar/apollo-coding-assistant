@@ -104,6 +104,7 @@ type MCPServer struct {
 	Command           string            `json:"command,omitempty"`
 	Args              []string          `json:"args,omitempty"`
 	Env               map[string]string `json:"env,omitempty"`
+	PassEnv           []string          `json:"pass_env,omitempty"`
 	Dir               string            `json:"dir,omitempty"`
 	URL               string            `json:"url,omitempty"`
 	Headers           map[string]string `json:"headers,omitempty"`
@@ -111,6 +112,10 @@ type MCPServer struct {
 	ConnectTimeoutSec int               `json:"connect_timeout_sec,omitempty"`
 	Disabled          bool              `json:"disabled,omitempty"`
 	MaxDescLen        int               `json:"max_desc_len,omitempty"`
+	MaxTools          int               `json:"max_tools,omitempty"`
+	MaxSchemaBytes    int               `json:"max_schema_bytes,omitempty"`
+	Trusted           bool              `json:"trusted,omitempty"`
+	AllowedTools      []string          `json:"allowed_tools,omitempty"`
 }
 
 // ThinkingProfile overrides reasoning capabilities and model limits for a

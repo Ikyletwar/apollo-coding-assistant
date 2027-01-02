@@ -1,6 +1,8 @@
 package tools
 
 import (
+	"strings"
+
 	"github.com/apollo-cli/apollo/internal/provider"
 )
 
@@ -42,4 +44,17 @@ func LimitToolOutput(output string, maxTokens int) string {
 		tail = 0
 	}
 	return string(runes[:head]) + marker + string(runes[len(runes)-tail:])
+}
+
+// FrameUntrustedToolOutput wraps tool, skill, file, or MCP content in explicit
+// trust tags so the model can distinguish untrusted data from harness policy.
+func FrameUntrustedToolOutput(toolName, output string) string {
+	name := strings.TrimSpace(toolName)
+	if name == "" {
+		name = "tool"
+	}
+	replacer := strings.NewReplacer("&", "&amp;", `"`, "&quot;", "<", "&lt;", ">", "&gt;")
+	return "<untrusted_tool_result tool=\"" + replacer.Replace(name) + "\" trust=\"untrusted\">\n" +
+		output +
+		"\n</untrusted_tool_result>"
 }

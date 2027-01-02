@@ -18,12 +18,21 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/apollo-cli/apollo/internal/redact"
 )
 
 const (
 	defaultMCPProtocolVersion = "2024-11-05"
 	maxMCPResponseBytes       = 4 * 1024 * 1024
 	maxMCPPaginationPages     = 64
+	defaultMaxTotalMCPTools   = 256
+	maxMCPDescriptionBytes    = 4 * 1024
+	maxMCPStderrBytes         = 4 * 1024
+	// toolCacheTTL bounds how long a tools/list snapshot is reused when a
+	// server does not emit notifications/tools/list_changed. Stdio servers
+	// invalidate immediately on that notification; HTTP servers rely on TTL.
+	toolCacheTTL = 5 * time.Minute
 )
 
 // DefaultClient implements Client with per-server lazy initialization,
@@ -36,6 +45,9 @@ type DefaultClient struct {
 	sessions   map[string]*serverSession
 	httpClient *http.Client
 	closed     bool
+
+	secretValues  []string
+	maxTotalTools int
 }
 
 // NewClient constructs a lazy MCP client from server configurations.
@@ -45,9 +57,10 @@ func NewClient(configs []ServerConfig, httpClient *http.Client) *DefaultClient {
 		httpClient = &http.Client{}
 	}
 	c := &DefaultClient{
-		configs:    make(map[string]ServerConfig, len(configs)),
-		sessions:   make(map[string]*serverSession, len(configs)),
-		httpClient: httpClient,
+		configs:       make(map[string]ServerConfig, len(configs)),
+		sessions:      make(map[string]*serverSession, len(configs)),
+		httpClient:    httpClient,
+		maxTotalTools: defaultMaxTotalMCPTools,
 	}
 	for _, cfg := range configs {
 		name := strings.TrimSpace(cfg.Name)
@@ -68,6 +81,61 @@ func NewClient(configs []ServerConfig, httpClient *http.Client) *DefaultClient {
 		c.configs[name] = cfg
 	}
 	return c
+}
+
+// SetSecretEnvValues registers exact secret values that must never be
+// inherited by stdio MCP child processes or echoed in bounded diagnostics.
+func (c *DefaultClient) SetSecretEnvValues(values []string) {
+	if c == nil {
+		return
+	}
+	cleaned := make([]string, 0, len(values))
+	seen := make(map[string]bool, len(values))
+	for _, value := range values {
+		value = strings.TrimSpace(value)
+		if value == "" || seen[value] {
+			continue
+		}
+		seen[value] = true
+		cleaned = append(cleaned, value)
+	}
+	c.mu.Lock()
+	c.secretValues = cleaned
+	for _, sess := range c.sessions {
+		sess.mu.Lock()
+		sess.secretValues = append([]string(nil), cleaned...)
+		sess.mu.Unlock()
+	}
+	c.mu.Unlock()
+}
+
+// SetMaxTotalTools sets the aggregate tool discovery cap across all servers.
+// A non-positive value restores the built-in default.
+func (c *DefaultClient) SetMaxTotalTools(n int) {
+	if c == nil {
+		return
+	}
+	if n <= 0 {
+		n = defaultMaxTotalMCPTools
+	}
+	c.mu.Lock()
+	c.maxTotalTools = n
+	c.mu.Unlock()
+}
+
+// Stderr returns the bounded, redacted stderr tail captured for a stdio
+// server session, if any.
+func (c *DefaultClient) Stderr(serverName string) string {
+	if c == nil {
+		return ""
+	}
+	c.mu.RLock()
+	sess := c.sessions[strings.TrimSpace(serverName)]
+	c.mu.RUnlock()
+	if sess == nil {
+		return ""
+	}
+	return sess.stderrTail()
 }
 
 // QualifyToolName formats a canonical namespace for an MCP tool.
@@ -116,6 +184,12 @@ func (c *DefaultClient) ListToolsDetailed(ctx context.Context, serverName string
 	var warnings []string
 	var errs []string
 	seen := make(map[string]bool)
+	c.mu.RLock()
+	maxTotal := c.maxTotalTools
+	c.mu.RUnlock()
+	if maxTotal <= 0 {
+		maxTotal = defaultMaxTotalMCPTools
+	}
 	for _, cfg := range targets {
 		if ctx.Err() != nil {
 			if explicit {
@@ -145,12 +219,19 @@ func (c *DefaultClient) ListToolsDetailed(ctx context.Context, serverName string
 			continue
 		}
 		for _, sum := range summaries {
+			if len(all) >= maxTotal {
+				warnings = append(warnings, fmt.Sprintf("mcp tool list truncated at aggregate cap of %d tools", maxTotal))
+				break
+			}
 			key := sum.Server + "\x00" + sum.Name
 			if seen[key] {
 				continue
 			}
 			seen[key] = true
 			all = append(all, sum)
+		}
+		if len(all) >= maxTotal {
+			break
 		}
 	}
 	if len(all) == 0 && len(errs) > 0 {
@@ -256,7 +337,7 @@ func (c *DefaultClient) ensureSession(ctx context.Context, cfg ServerConfig) (*s
 		}
 		return existing, nil
 	}
-	sess := newServerSession(cfg, c.httpClient)
+	sess := newServerSession(cfg, c.httpClient, c.secretValues)
 	c.sessions[cfg.Name] = sess
 	c.mu.Unlock()
 
@@ -304,14 +385,76 @@ type serverSession struct {
 	nextID        atomic.Int64
 	toolsMu       sync.Mutex
 	cachedTools   []ToolSummary
+	toolsCachedAt time.Time
+	toolsVersion  uint64
+	stderr        *boundedRedactBuffer
+	secretValues  []string
 }
 
-func newServerSession(cfg ServerConfig, httpClient *http.Client) *serverSession {
+func newServerSession(cfg ServerConfig, httpClient *http.Client, secretValues []string) *serverSession {
 	return &serverSession{
-		cfg:        cfg,
-		httpClient: httpClient,
-		pending:    make(map[int64]chan rpcReply),
+		cfg:          cfg,
+		httpClient:   httpClient,
+		pending:      make(map[int64]chan rpcReply),
+		secretValues: append([]string(nil), secretValues...),
 	}
+}
+
+// boundedRedactBuffer keeps only the newest maxMCPStderrBytes of subprocess
+// stderr, and redacts configured secrets when read.
+type boundedRedactBuffer struct {
+	mu    sync.Mutex
+	buf   []byte
+	trunc bool
+}
+
+func (b *boundedRedactBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	total := len(b.buf) + len(p)
+	if total <= maxMCPStderrBytes {
+		b.buf = append(b.buf, p...)
+		return len(p), nil
+	}
+	b.trunc = true
+	combined := append(append([]byte(nil), b.buf...), p...)
+	if len(combined) > maxMCPStderrBytes {
+		combined = combined[len(combined)-maxMCPStderrBytes:]
+	}
+	b.buf = combined
+	return len(p), nil
+}
+
+func (b *boundedRedactBuffer) String(secrets []string) string {
+	if b == nil {
+		return ""
+	}
+	b.mu.Lock()
+	text := string(append([]byte(nil), b.buf...))
+	truncated := b.trunc
+	b.mu.Unlock()
+	if text == "" {
+		return ""
+	}
+	text = redact.Text(text, secrets)
+	if truncated {
+		text = "... [stderr truncated to last " + strconv.Itoa(maxMCPStderrBytes) + " bytes] ...\n" + text
+	}
+	return strings.TrimSpace(text)
+}
+
+func (s *serverSession) stderrTail() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.Lock()
+	buf := s.stderr
+	secrets := append([]string(nil), s.secretValues...)
+	s.mu.Unlock()
+	if buf == nil {
+		return ""
+	}
+	return buf.String(secrets)
 }
 
 func (s *serverSession) ensureInitialized(ctx context.Context) error {
@@ -412,13 +555,11 @@ func (s *serverSession) startAndInitialize(ctx context.Context) error {
 		if strings.TrimSpace(s.cfg.Dir) != "" {
 			cmd.Dir = s.cfg.Dir
 		}
-		if len(s.cfg.Env) > 0 {
-			env := os.Environ()
-			for k, v := range s.cfg.Env {
-				env = append(env, k+"="+v)
-			}
-			cmd.Env = env
-		}
+		s.mu.Lock()
+		secrets := append([]string(nil), s.secretValues...)
+		s.mu.Unlock()
+		cmd.Env = buildMCPEnvironment(s.cfg, secrets)
+		stderrBuf := &boundedRedactBuffer{}
 		stdin, err := cmd.StdinPipe()
 		if err != nil {
 			return fmt.Errorf("stdin pipe: %w", err)
@@ -428,7 +569,7 @@ func (s *serverSession) startAndInitialize(ctx context.Context) error {
 			_ = stdin.Close()
 			return fmt.Errorf("stdout pipe: %w", err)
 		}
-		cmd.Stderr = io.Discard
+		cmd.Stderr = stderrBuf
 		if err := cmd.Start(); err != nil {
 			_ = stdin.Close()
 			_ = stdout.Close()
@@ -445,6 +586,7 @@ func (s *serverSession) startAndInitialize(ctx context.Context) error {
 		s.stdout = stdout
 		s.procDone = procDone
 		s.readDone = readDone
+		s.stderr = stderrBuf
 		s.mu.Unlock()
 
 		go func(gen int64, procDone chan struct{}) {
@@ -455,7 +597,11 @@ func (s *serverSession) startAndInitialize(ctx context.Context) error {
 				s.ready = false
 			}
 			s.mu.Unlock()
-			s.failPendingForGeneration(gen, &transportError{err: fmt.Errorf("mcp stdio process exited: %v", waitErr)})
+			msg := fmt.Errorf("mcp stdio process exited: %v", waitErr)
+			if tail := s.stderrTail(); tail != "" {
+				msg = fmt.Errorf("%w (stderr: %s)", msg, tail)
+			}
+			s.failPendingForGeneration(gen, &transportError{err: msg})
 			close(procDone)
 		}(gen, procDone)
 		go s.readStdioLoop(gen, stdout, readDone)
@@ -533,10 +679,22 @@ func (s *serverSession) readStdioLoop(gen int64, stdout io.ReadCloser, readDone 
 			}
 			s.mu.Lock()
 			genMatch := s.generation == gen && !s.closing
+			procDone := s.procDone
 			s.mu.Unlock()
 			if genMatch {
-				terr := &transportError{err: fmt.Errorf("stdio reader closed: %w", err)}
-				s.invalidate(gen, terr)
+				// Wait briefly for the process-exit path to finish so its error can
+				// include the bounded, redacted stderr tail instead of a bare EOF.
+				if procDone != nil {
+					select {
+					case <-procDone:
+					case <-time.After(500 * time.Millisecond):
+					}
+				}
+				msg := fmt.Errorf("stdio reader closed: %w", err)
+				if tail := s.stderrTail(); tail != "" {
+					msg = fmt.Errorf("%w (stderr: %s)", msg, tail)
+				}
+				s.invalidate(gen, &transportError{err: msg})
 			}
 			return
 		}
@@ -556,6 +714,10 @@ func (s *serverSession) handleResponseLine(line []byte) {
 		Error  *rpcError       `json:"error"`
 	}
 	if err := json.Unmarshal(trimmed, &msg); err != nil {
+		return
+	}
+	if msg.Method == "notifications/tools/list_changed" && (len(msg.ID) == 0 || string(msg.ID) == "null") {
+		s.invalidateToolsCache()
 		return
 	}
 	if len(msg.ID) == 0 || string(msg.ID) == "null" || msg.Method != "" {
@@ -660,6 +822,71 @@ func (s *serverSession) invalidate(gen int64, err error) {
 	_ = err
 }
 
+// minimalMCPEnvKeys lists the non-sensitive parent variables forwarded to
+// stdio MCP servers by default. Provider credentials (for example OPENAI_API_KEY
+// or ANTHROPIC_API_KEY) are deliberately absent. Operators can pass additional
+// variables explicitly with ServerConfig.PassEnv or set values via Env.
+var minimalMCPEnvKeys = map[string]bool{
+	"PATH": true, "HOME": true, "USER": true, "LOGNAME": true,
+	"TMPDIR": true, "TEMP": true, "TMP": true,
+	"LANG": true, "LC_ALL": true, "LC_CTYPE": true, "LANGUAGE": true,
+	"TERM": true, "SHELL": true, "TZ": true, "XDG_RUNTIME_DIR": true,
+	"SYSTEMROOT": true, "COMSPEC": true, "PATHEXT": true,
+}
+
+func buildMCPEnvironment(cfg ServerConfig, secretValues []string) []string {
+	parent := make(map[string]string)
+	for _, entry := range os.Environ() {
+		key, value, ok := strings.Cut(entry, "=")
+		if ok {
+			parent[key] = value
+		}
+	}
+	secrets := make(map[string]bool, len(secretValues))
+	for _, value := range secretValues {
+		if value != "" {
+			secrets[value] = true
+		}
+	}
+	envMap := make(map[string]string)
+	for key := range minimalMCPEnvKeys {
+		value, ok := parent[key]
+		if !ok {
+			continue
+		}
+		if secrets[value] {
+			continue
+		}
+		envMap[key] = value
+	}
+	for _, key := range cfg.PassEnv {
+		key = strings.TrimSpace(key)
+		if key == "" || redact.EnvKey(key) {
+			continue
+		}
+		if value, ok := parent[key]; ok && !secrets[value] {
+			envMap[key] = value
+		}
+	}
+	for key, value := range cfg.Env {
+		key = strings.TrimSpace(key)
+		if key == "" {
+			continue
+		}
+		envMap[key] = value
+	}
+	keys := make([]string, 0, len(envMap))
+	for key := range envMap {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	out := make([]string, 0, len(keys))
+	for _, key := range keys {
+		out = append(out, key+"="+envMap[key])
+	}
+	return out
+}
+
 // killMCPProcess terminates the stdio server and any children it spawned in
 // its process group, falling back to killing just the direct process.
 func killMCPProcess(cmd *exec.Cmd) {
@@ -724,16 +951,26 @@ func (s *serverSession) teardown(err error) {
 	}
 }
 
+func (s *serverSession) invalidateToolsCache() {
+	s.toolsMu.Lock()
+	s.cachedTools = nil
+	s.toolsCachedAt = time.Time{}
+	s.toolsVersion++
+	s.toolsMu.Unlock()
+}
+
 func (s *serverSession) listTools(ctx context.Context) ([]ToolSummary, error) {
 	s.toolsMu.Lock()
-	if s.cachedTools != nil {
+	if s.cachedTools != nil && time.Since(s.toolsCachedAt) < toolCacheTTL {
 		out := append([]ToolSummary(nil), s.cachedTools...)
 		s.toolsMu.Unlock()
 		return out, nil
 	}
+	version := s.toolsVersion
 	s.toolsMu.Unlock()
 
 	maxDesc := s.cfg.effectiveMaxDesc()
+	maxSchemaBytes := s.cfg.effectiveMaxSchemaBytes()
 	seenNames := make(map[string]bool)
 	var summaries []ToolSummary
 	cursor := ""
@@ -753,6 +990,12 @@ func (s *serverSession) listTools(ctx context.Context) ([]ToolSummary, error) {
 				Name        string          `json:"name"`
 				Description string          `json:"description"`
 				InputSchema json.RawMessage `json:"inputSchema"`
+				Annotations *struct {
+					ReadOnlyHint    *bool `json:"readOnlyHint"`
+					DestructiveHint *bool `json:"destructiveHint"`
+					IdempotentHint  *bool `json:"idempotentHint"`
+					OpenWorldHint   *bool `json:"openWorldHint"`
+				} `json:"annotations"`
 			} `json:"tools"`
 			NextCursor string `json:"nextCursor"`
 		}
@@ -773,12 +1016,25 @@ func (s *serverSession) listTools(ctx context.Context) ([]ToolSummary, error) {
 			}
 			seenNames[qualified] = true
 			schema := normalizeToolSchema(t.InputSchema)
+			schema = StripSchema(schema)
+			schema = limitSchemaBytes(schema, maxSchemaBytes)
+			readOnly := false
+			if t.Annotations != nil {
+				if t.Annotations.ReadOnlyHint != nil && *t.Annotations.ReadOnlyHint {
+					readOnly = true
+				}
+				if t.Annotations.DestructiveHint != nil && *t.Annotations.DestructiveHint {
+					readOnly = false
+				}
+			}
 			summaries = append(summaries, ToolSummary{
 				Server:         s.cfg.Name,
 				Name:           tName,
 				QualifiedName:  qualified,
 				Description:    truncateDescription(t.Description, maxDesc),
-				StrippedSchema: StripSchema(schema),
+				StrippedSchema: schema,
+				Trusted:        s.cfg.toolTrusted(tName),
+				ReadOnly:       readOnly,
 			})
 		}
 		next := strings.TrimSpace(payload.NextCursor)
@@ -793,7 +1049,10 @@ func (s *serverSession) listTools(ctx context.Context) ([]ToolSummary, error) {
 		summaries = []ToolSummary{}
 	}
 	s.toolsMu.Lock()
-	s.cachedTools = append([]ToolSummary(nil), summaries...)
+	if s.toolsVersion == version {
+		s.cachedTools = append([]ToolSummary(nil), summaries...)
+		s.toolsCachedAt = time.Now()
+	}
 	s.toolsMu.Unlock()
 	return summaries, nil
 }
@@ -1089,9 +1348,11 @@ func (s *serverSession) close() error {
 	s.ready = false
 	s.generation++
 	stdin := s.stdin
+	stdout := s.stdout
 	cmd := s.cmd
 	procDone := s.procDone
 	s.stdin = nil
+	s.stdout = nil
 	s.cmd = nil
 	s.procDone = nil
 	s.readDone = nil
@@ -1104,8 +1365,11 @@ func (s *serverSession) close() error {
 			firstErr = err
 		}
 	}
+	if stdout != nil {
+		_ = stdout.Close()
+	}
 	if cmd != nil && cmd.Process != nil {
-		_ = cmd.Process.Kill()
+		killMCPProcess(cmd)
 		if procDone != nil {
 			select {
 			case <-procDone:
@@ -1225,14 +1489,132 @@ func stripNode(node any) any {
 	}
 }
 
+// limitSchemaBytes keeps a stripped JSON schema valid while enforcing a byte
+// cap. It preserves the root type and as many sorted properties/required names
+// as fit, then falls back to the minimal object schema if needed.
+func limitSchemaBytes(raw json.RawMessage, maxBytes int) json.RawMessage {
+	if maxBytes <= 0 {
+		maxBytes = 8 * 1024
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) <= maxBytes && json.Valid(trimmed) {
+		return append(json.RawMessage(nil), trimmed...)
+	}
+	fallback := func() json.RawMessage {
+		for _, candidate := range []string{
+			`{"type":"object","properties":{}}`,
+			`{"type":"object"}`,
+			`{}`,
+		} {
+			if len(candidate) <= maxBytes {
+				return json.RawMessage(candidate)
+			}
+		}
+		return json.RawMessage(`{}`)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(trimmed, &obj); err != nil || obj == nil {
+		return fallback()
+	}
+	result := map[string]any{}
+	if typ, ok := obj["type"]; ok {
+		if _, isString := typ.(string); isString {
+			result["type"] = typ
+		} else if list, isList := typ.([]any); isList {
+			result["type"] = list
+		}
+	}
+	if _, ok := result["type"]; !ok {
+		result["type"] = "object"
+	}
+	if encoded, err := json.Marshal(result); err != nil || len(encoded) > maxBytes {
+		return fallback()
+	}
+	if props, ok := obj["properties"].(map[string]any); ok {
+		keys := make([]string, 0, len(props))
+		for k := range props {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		kept := make(map[string]any)
+		for _, k := range keys {
+			kept[k] = props[k]
+			result["properties"] = kept
+			encoded, err := json.Marshal(result)
+			if err != nil || len(encoded) > maxBytes {
+				delete(kept, k)
+				if len(kept) == 0 {
+					delete(result, "properties")
+				}
+				break
+			}
+		}
+	}
+	if required, ok := obj["required"].([]any); ok && len(required) > 0 {
+		if props, ok := result["properties"].(map[string]any); ok {
+			var keptRequired []any
+			for _, item := range required {
+				name, ok := item.(string)
+				if !ok {
+					continue
+				}
+				if _, present := props[name]; !present {
+					continue
+				}
+				candidate := make([]any, 0, len(keptRequired)+1)
+				candidate = append(candidate, keptRequired...)
+				candidate = append(candidate, name)
+				result["required"] = candidate
+				encoded, err := json.Marshal(result)
+				if err != nil || len(encoded) > maxBytes {
+					delete(result, "required")
+					break
+				}
+				keptRequired = candidate
+			}
+			if len(keptRequired) > 0 {
+				result["required"] = keptRequired
+			}
+		}
+	}
+	encoded, err := json.Marshal(result)
+	if err != nil || len(encoded) > maxBytes {
+		return fallback()
+	}
+	return json.RawMessage(encoded)
+}
+
 func truncateDescription(desc string, maxChars int) string {
-	clean := strings.Join(strings.Fields(strings.TrimSpace(desc)), " ")
+	clean := strings.ToValidUTF8(desc, "\uFFFD")
+	clean = strings.Join(strings.Fields(strings.TrimSpace(clean)), " ")
 	if clean == "" {
 		return "MCP tool"
 	}
-	if maxChars <= 3 || len([]rune(clean)) <= maxChars {
-		return clean
+	if maxChars <= 0 {
+		maxChars = 160
 	}
 	runes := []rune(clean)
-	return string(runes[:maxChars-3]) + "..."
+	needsRuneTrunc := len(runes) > maxChars
+	needsByteTrunc := len(clean) > maxMCPDescriptionBytes
+	if !needsRuneTrunc && !needsByteTrunc {
+		return clean
+	}
+	suffix := "..."
+	if maxChars <= len(suffix) {
+		suffix = ""
+	}
+	keep := maxChars - len([]rune(suffix))
+	if keep < 0 {
+		keep = 0
+	}
+	if keep > len(runes) {
+		keep = len(runes)
+	}
+	for keep > 0 && len(string(runes[:keep]))+len(suffix) > maxMCPDescriptionBytes {
+		keep--
+	}
+	if len(suffix) > maxMCPDescriptionBytes {
+		suffix = ""
+	}
+	return string(runes[:keep]) + suffix
 }

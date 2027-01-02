@@ -25,6 +25,7 @@ func TestStdioMCPHelperProcess(t *testing.T) {
 
 	reader := bufio.NewReader(os.Stdin)
 	var writeMu sync.Mutex
+	var listCalls atomic.Int32
 	send := func(resp map[string]any) {
 		encoded, _ := json.Marshal(resp)
 		writeMu.Lock()
@@ -70,6 +71,18 @@ func TestStdioMCPHelperProcess(t *testing.T) {
 					},
 				}
 			case "tools/list":
+				callNum := listCalls.Add(1)
+				description := "Execute a read-only SQL query against the analytics warehouse with strict row limits and verbose documentation."
+				if os.Getenv("APOLLO_MCP_NOTIFY_LIST") == "1" {
+					if callNum == 1 {
+						send(map[string]any{
+							"jsonrpc": "2.0",
+							"method":  "notifications/tools/list_changed",
+						})
+					} else {
+						description = "Updated tool description after list_changed notification."
+					}
+				}
 				resp = map[string]any{
 					"jsonrpc": "2.0",
 					"id":      json.RawMessage(req.ID),
@@ -77,7 +90,7 @@ func TestStdioMCPHelperProcess(t *testing.T) {
 						"tools": []map[string]any{
 							{
 								"name":        "query_db",
-								"description": "Execute a read-only SQL query against the analytics warehouse with strict row limits and verbose documentation.",
+								"description": description,
 								"inputSchema": map[string]any{
 									"$schema":     "https://json-schema.org/draft/2020-12/schema",
 									"title":       "QueryDBInput",
@@ -112,6 +125,10 @@ func TestStdioMCPHelperProcess(t *testing.T) {
 				_ = json.Unmarshal(req.Params, &params)
 				args := params.Arguments
 				if kill, _ := args["kill"].(bool); kill {
+					os.Exit(1)
+				}
+				if failStderr, _ := args["fail_stderr"].(bool); failStderr {
+					fmt.Fprintf(os.Stderr, "mcp helper failed with secret=%s\n", os.Getenv("APOLLO_MCP_HELPER_SECRET"))
 					os.Exit(1)
 				}
 				if ms, ok := args["sleep_ms"].(float64); ok && ms > 0 {

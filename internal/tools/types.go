@@ -6,6 +6,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"sync"
 
 	"github.com/apollo-cli/apollo/internal/db"
@@ -79,8 +80,9 @@ type SessionContext struct {
 	Snapshots SnapshotRecorder
 	Depth     int
 
-	mu    sync.RWMutex
-	reads map[string]FileReadState
+	mu           sync.RWMutex
+	reads        map[string]FileReadState
+	secretValues []string
 }
 
 // NewSessionContext initializes a thread-safe per-session tool context.
@@ -119,6 +121,35 @@ func (s *SessionContext) SetMode(mode PermissionMode) {
 	s.mu.Lock()
 	s.Mode = mode
 	s.mu.Unlock()
+}
+
+// SetSecretValues registers configured secret values that must be redacted from
+// approval previews and model-visible diagnostics for this session.
+func (s *SessionContext) SetSecretValues(values []string) {
+	if s == nil {
+		return
+	}
+	cleaned := make([]string, 0, len(values))
+	seen := make(map[string]bool, len(values))
+	for _, value := range values {
+		if value = strings.TrimSpace(value); value == "" || seen[value] {
+			continue
+		}
+		seen[value] = true
+		cleaned = append(cleaned, value)
+	}
+	s.mu.Lock()
+	s.secretValues = cleaned
+	s.mu.Unlock()
+}
+
+func (s *SessionContext) getSecretValues() []string {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return append([]string(nil), s.secretValues...)
 }
 
 func (s *SessionContext) getReadState(key string) (FileReadState, bool) {

@@ -69,7 +69,7 @@ func (t *LoadSkillTool) Execute(ctx context.Context, _ *SessionContext, args jso
 			return ExecResult{IsError: true, Output: err.Error()}, nil
 		}
 		out := fmt.Sprintf("# Skill Resource: %s / %s\n\n%s", name, resource, strings.TrimSpace(content))
-		out = boundSkillToolOutput(out)
+		out = FrameUntrustedToolOutput("load_skill_resource", boundSkillToolOutput(out))
 		return ExecResult{
 			Output:  out,
 			Summary: fmt.Sprintf("Loaded skill resource %q from %q", resource, name),
@@ -89,7 +89,7 @@ func (t *LoadSkillTool) Execute(ctx context.Context, _ *SessionContext, args jso
 			fmt.Fprintf(&sb, "- %s (%d bytes)\n", r.Path, r.Size)
 		}
 	}
-	out := boundSkillToolOutput(sb.String())
+	out := FrameUntrustedToolOutput("load_skill", boundSkillToolOutput(sb.String()))
 	return ExecResult{
 		Output:  out,
 		Summary: fmt.Sprintf("Loaded skill %q (%s)", sk.Name, sk.Scope),

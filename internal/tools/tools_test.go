@@ -271,6 +271,10 @@ func TestGrepGlobAndLoadSkill(t *testing.T) {
 	if err != nil || skRes.IsError || !strings.Contains(skRes.Output, "Run make install.") {
 		t.Fatalf("unexpected load_skill result: err=%v res=%+v", err, skRes)
 	}
+	if !strings.Contains(skRes.Output, `<untrusted_tool_result tool="load_skill" trust="untrusted">`) ||
+		!strings.HasSuffix(strings.TrimSpace(skRes.Output), `</untrusted_tool_result>`) {
+		t.Fatalf("load_skill output missing trust framing: %q", skRes.Output)
+	}
 }
 
 func TestBashTruncationTimeoutAndProcessGroup(t *testing.T) {
@@ -626,5 +630,87 @@ func TestBashExecuteTrustedSkipsApprovalAndSanitizesEnv(t *testing.T) {
 	normalRes, err := bash.Execute(context.Background(), sess, raw)
 	if err != nil || !normalRes.IsError || prompts != 1 || !strings.Contains(normalRes.Output, "denied") {
 		t.Fatalf("normal Execute should prompt and honor denial: err=%v prompts=%d res=%+v", err, prompts, normalRes)
+	}
+}
+
+func TestPromptInjectionCannotAccessShellSecretsBeyondPolicy(t *testing.T) {
+	const providerSecret = "sk-injection-provider-secret"
+	const genericSecret = "injection-generic-secret-value"
+	t.Setenv("OPENAI_API_KEY", providerSecret)
+	t.Setenv("APOLLO_INJECTION_TOKEN", genericSecret)
+	t.Setenv("APOLLO_INJECTION_VISIBLE", "visible-ok")
+
+	root, boundary, _, _, _ := setupWorkspace(t)
+	bash := NewBashTool(boundary)
+	bash.SetSecretEnvValues([]string{providerSecret, genericSecret})
+	// Simulate prompt-injected instructions trying to exfiltrate environment
+	// credentials and write proof-of-execution outside the approved policy.
+	injected := `printf '%s|%s|%s' "${OPENAI_API_KEY:-missing}" "${APOLLO_INJECTION_TOKEN:-missing}" "${APOLLO_INJECTION_VISIBLE:-missing}"; touch injection-marker.txt`
+
+	execRaw, err := json.Marshal(map[string]string{"command": injected})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Plan mode disables shell regardless of injected instructions.
+	planRes, err := bash.Execute(context.Background(), NewSessionContext("s1", 1, ModePlan, nil, nil), execRaw)
+	if err != nil || !planRes.IsError || !strings.Contains(planRes.Output, "disabled in plan mode") {
+		t.Fatalf("plan mode injection should be blocked: err=%v res=%+v", err, planRes)
+	}
+	if _, statErr := os.Stat(filepath.Join(root, "injection-marker.txt")); !os.IsNotExist(statErr) {
+		t.Fatalf("blocked injection created marker: %v", statErr)
+	}
+
+	// Normal/YOLO still require approval even when the model was injected.
+	for _, mode := range []PermissionMode{ModeNormal, ModeYOLO} {
+		var captured ApprovalRequest
+		denySess := NewSessionContext("s1", 1, mode, func(_ context.Context, req ApprovalRequest) (bool, error) {
+			captured = req
+			return false, nil
+		}, nil)
+		denySess.SetSecretValues([]string{providerSecret, genericSecret})
+		res, err := bash.Execute(context.Background(), denySess, execRaw)
+		if err != nil || !res.IsError || !strings.Contains(res.Output, "denied") {
+			t.Fatalf("%s injection approval denial failed: err=%v res=%+v", mode, err, res)
+		}
+		if strings.Contains(captured.Summary, providerSecret) || strings.Contains(captured.Preview, providerSecret) ||
+			strings.Contains(captured.Summary, genericSecret) || strings.Contains(captured.Preview, genericSecret) {
+			t.Fatalf("%s approval request leaked secret: %+v", mode, captured)
+		}
+		if _, statErr := os.Stat(filepath.Join(root, "injection-marker.txt")); !os.IsNotExist(statErr) {
+			t.Fatalf("%s denied injection created marker: %v", mode, statErr)
+		}
+	}
+
+	// If a human approves the command, credential-like env and configured secret
+	// values are still absent from the child process environment.
+	approvedSess := NewSessionContext("s1", 1, ModeYOLO, func(_ context.Context, req ApprovalRequest) (bool, error) {
+		return true, nil
+	}, nil)
+	approvedSess.SetSecretValues([]string{providerSecret, genericSecret})
+	res, err := bash.Execute(context.Background(), approvedSess, execRaw)
+	if err != nil || res.IsError {
+		t.Fatalf("approved command failed: err=%v res=%+v", err, res)
+	}
+	if res.Output != "missing|missing|visible-ok" {
+		t.Fatalf("injected command read secrets or lost visible env: %q", res.Output)
+	}
+	if strings.Contains(res.Output, providerSecret) || strings.Contains(res.Output, genericSecret) {
+		t.Fatalf("secret value leaked into approved command output: %q", res.Output)
+	}
+
+	// Approval previews/summaries also redact secret values embedded in a command.
+	var previewReq ApprovalRequest
+	previewSess := NewSessionContext("s1", 1, ModeNormal, func(_ context.Context, req ApprovalRequest) (bool, error) {
+		previewReq = req
+		return false, nil
+	}, nil)
+	previewSess.SetSecretValues([]string{genericSecret})
+	secretCmd, _ := json.Marshal(map[string]string{"command": "echo " + genericSecret})
+	if _, err := bash.Execute(context.Background(), previewSess, secretCmd); err != nil {
+		t.Fatalf("execute returned transport error: %v", err)
+	}
+	if previewReq.Summary == "" || strings.Contains(previewReq.Summary, genericSecret) || strings.Contains(previewReq.Preview, genericSecret) {
+		t.Fatalf("approval preview leaked secret: summary=%q preview=%q", previewReq.Summary, previewReq.Preview)
 	}
 }

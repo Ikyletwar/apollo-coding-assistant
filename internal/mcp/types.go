@@ -6,6 +6,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"time"
 )
 
@@ -24,7 +25,8 @@ type ServerConfig struct {
 	Transport         Transport         `json:"transport"`
 	Command           string            `json:"command,omitempty"`             // stdio: executable path or name
 	Args              []string          `json:"args,omitempty"`                // stdio: command arguments
-	Env               map[string]string `json:"env,omitempty"`                 // stdio: extra environment variables
+	Env               map[string]string `json:"env,omitempty"`                 // stdio: explicit extra environment variables
+	PassEnv           []string          `json:"pass_env,omitempty"`            // stdio: extra parent variables to forward (still scrubbed)
 	Dir               string            `json:"dir,omitempty"`                 // stdio: optional working directory
 	URL               string            `json:"url,omitempty"`                 // http: MCP endpoint URL
 	Headers           map[string]string `json:"headers,omitempty"`             // http: static headers (e.g. Authorization)
@@ -33,6 +35,9 @@ type ServerConfig struct {
 	Disabled          bool              `json:"disabled,omitempty"`            // skip server when true
 	MaxDescLen        int               `json:"max_desc_len,omitempty"`        // stripped description cap (default 160)
 	MaxTools          int               `json:"max_tools,omitempty"`           // discovered tool cap (default 128)
+	MaxSchemaBytes    int               `json:"max_schema_bytes,omitempty"`    // stripped schema byte cap (default 8192)
+	Trusted           bool              `json:"trusted,omitempty"`             // server tools may run without extra YOLO approval
+	AllowedTools      []string          `json:"allowed_tools,omitempty"`       // trusted tool names for this server
 }
 
 func (c ServerConfig) effectiveTimeout() time.Duration {
@@ -64,15 +69,38 @@ func (c ServerConfig) effectiveMaxTools() int {
 	}
 	return 128
 }
+func (c ServerConfig) effectiveMaxSchemaBytes() int {
+	if c.MaxSchemaBytes > 0 {
+		return c.MaxSchemaBytes
+	}
+	return 8 * 1024
+}
+
+func (c ServerConfig) toolTrusted(toolName string) bool {
+	if c.Trusted {
+		return true
+	}
+	for _, allowed := range c.AllowedTools {
+		if strings.TrimSpace(allowed) == toolName {
+			return true
+		}
+	}
+	return false
+}
 
 // ToolSummary holds token-lean metadata and a stripped parameter schema for an
 // MCP tool. Full schema parsing is deferred until execution or explicit load.
+// Trusted is true for operator-approved servers/tools; ReadOnly reflects an
+// explicit MCP readOnlyHint annotation. Unknown tools default to untrusted and
+// side-effecting.
 type ToolSummary struct {
 	Server         string          `json:"server"`
 	Name           string          `json:"name"`
 	QualifiedName  string          `json:"qualified_name"` // e.g. "mcp__<server>__<tool>"
 	Description    string          `json:"description"`
 	StrippedSchema json.RawMessage `json:"stripped_schema"`
+	Trusted        bool            `json:"trusted,omitempty"`
+	ReadOnly       bool            `json:"read_only,omitempty"`
 }
 
 // CallResult represents normalized output returned by an MCP tool call.
