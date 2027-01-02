@@ -1,6 +1,6 @@
 # Apollo Roadmap Progress
 
-Last updated: 2026-01-02
+Last updated: 2027-01-02
 Repo baseline: `master` @ `0b76cc5` (working tree clean)
 Source audit: `/home/nihongo/.opencode/plan/apollo-production-audit-roadmap.md`
 
@@ -34,11 +34,11 @@ Source audit: `/home/nihongo/.opencode/plan/apollo-production-audit-roadmap.md`
 | Fase | Status | Progress | Catatan |
 |---|---|---|---|
 | P0 — Production safety/correctness blockers | DONE | 6/6 | Selesai di `4983438`; lanjut hardening `/connect` + live catalog |
-| P1 — Production hardening | ACTIVE/BLOCKED | 6/8 | P1-06/P1-08 parsial; P2 belum dimulai |
-| P2 — Quality, efficiency, operational robustness | LOCKED | 0/5 | Jangan mulai sebelum P1 selesai |
+| P1 — Production hardening | DONE | 8/8 | Selesai di `f7282cc`; lanjut P2 |
+| P2 — Quality, efficiency, operational robustness | ACTIVE | 0/5 | Mulai dari APO-P2-01 |
 | P3 — Polish and documentation | LOCKED | 0/2 | Jangan mulai sebelum P2 selesai |
 
-## Active Phase: P1 — Production hardening
+## Completed Phase: P1 — Production hardening
 
 - [x] **APO-P1-01 — Dynamic model router (main, compaction, subagent, `/init`)** — 2027-01-02; `5e262aa`; runtime router resolves main/compaction/subagent/init calls, supports provider/model overrides, and atomically switches TUI model state.
   - Scope: `ModelRef{Provider,Model}` + runtime router resolve saat call; adapters compaction/subagent/init pakai router; `SubagentTurnRequest` bawa provider/model & return usage; TUI `selectModel` update router atomik; dukung `compact_model`/`subagent_model` format `provider/model` atau map config; model unqualified tetap resolve ke active provider.
@@ -60,7 +60,7 @@ Source audit: `/home/nihongo/.opencode/plan/apollo-production-audit-roadmap.md`
   - Scope: `Cmd.WaitDelay`, tutup/abaikan pipe saat cancel, process-group kill juga di MCP Close, bounded wait fallback, output timeout best-effort.
   - Accept: `setsid`/background child yang pegang stdout kembali dalam waktu terbatas; tidak ada orphan process group; MCP Close membunuh child; output normal tidak berubah.
   - Test: proses Unix dengan marker/ps (skip OS unsupported), unit test konfigurasi WaitDelay.
-- [~] **APO-P1-06 — MCP safety, output bounds, approval transparency** — UTF-8 description/tool caps, schema bounds, process cleanup diperbaiki; approval trust classification dan secret-isolation audit masih blocked.
+- [x] **APO-P1-06 — MCP safety, output bounds, approval transparency** — 2027-01-02; `f7282cc`; token-bounded redacted MCP output, tool/schema/description caps, trust/read-only approval gating, minimal scrubbed env, bounded redacted stderr, list-changed cache invalidation, and process-group Close verified.
   - Scope: truncation token-aware + UTF-8 safe; cap jumlah tool/schema/description bytes; approval tampilkan argumen/preview ter-redaksi; klasifikasi server/tool trusted/untrusted dan approval eksplisit untuk side-effect untrusted walau YOLO (atau allowlist config); env minimal untuk stdio server tanpa provider keys; kill process group saat Close; stderr bounded + redacted; list-changed refresh atau dokumentasikan cache TTL.
   - Accept: response 4MB terpotong sesuai limit; approval redacted + wajib untuk untrusted side-effect; env child tanpa provider key; schema/tool count capped; close kill group; UTF-8 invalid fixed.
   - Test: response besar, non-ASCII, schema malformed, process tree, approval capture.
@@ -68,12 +68,12 @@ Source audit: `/home/nihongo/.opencode/plan/apollo-production-audit-roadmap.md`
   - Scope: encoding max token capability/config-aware (`max_completion_tokens` untuk official OpenAI reasoning bila perlu, tetap `max_tokens` untuk compatible provider); clamp thinking budget Anthropic ke min valid dan `max_output - reserved`; wire max_tokens hormati limit model/profile kecuali minimum API terdokumentasi; jangan naikkan diam-diam melebihi configured max tanpa justifikasi; usage sesuai semantics provider (fixture-tested, tanpa double count thinking/cache); replay reasoning item Responses API bila fixture/live butuh; capability fixture + klasifikasi error.
   - Accept: fixture test assert field wire eksak OpenAI chat/responses + Anthropic; thinking max tidak melebihi ceiling; total usage cocok fixture; test provider lama tetap lulus.
   - Test: httptest assert body request, unit budget/usage.
-- [~] **APO-P1-08 — Prompt trust boundaries, caps, secret isolation** — default prompt cap ditambahkan; full trust-boundary/secret-isolation acceptance masih blocked.
+- [x] **APO-P1-08 — Prompt trust boundaries, caps, secret isolation** — 2027-01-02; `f7282cc`; default prompt cap + explicit unlimited opt-out, bounded instruction/skill/index reads, skill metadata caps, untrusted content/tool framing, non-git ancestor boundary, and shell/MCP secret scrubbing with injection regression tests.
   - Scope: terapkan `defaultMaxPromptChars` default (dengan opt-out unlimited eksplisit); cap deskripsi skill/index/resource; bound pembacaan instruction/skill sebelum parsing; trust tag jelas untuk konten repo/skill/tool/MCP; stop ancestor walk di boundary repo/home bila tanpa `.git` (atau configurable); pastikan secret tidak terekspos ke tool/subprocess; dokumentasikan prompt hierarchy bukan enforcement.
   - Accept: prompt default patuh cap; input skill/index/file raksasa bounded; parent non-git tidak memuat file tak terkait; injection test tidak bisa akses secret shell melewati policy.
   - Test: prompt/skill input raksasa, non-git dir, snapshot/token baseline, injection regression.
 
-## P2 — Quality, efficiency, operational robustness (LOCKED sampai P1 selesai)
+## Active Phase: P2 — Quality, efficiency, operational robustness
 
 - [ ] **APO-P2-01 — Session-lifetime read deduplication**
   - Simpan satu session-scoped tool context/read cache di Agent/runtime; snapshot turn/mode/approval tetap per call; invalidate saat write/edit; cek mtime/digest; reset saat session switch/new.
@@ -102,15 +102,13 @@ Source audit: `/home/nihongo/.opencode/plan/apollo-production-audit-roadmap.md`
 
 ## Handoff for next session
 
-- Current active task: **APO-P1-06/P1-08** (parsial; security-operational scope blocked).
-- 2027-01-02: runtime router + atomic TUI adapter/model switch; compaction/subagent/init resolve router; model override map diterima; subagent response membawa usage. Full test, vet, race provider/agent/TUI, dan make install lulus sebelum tambahan regression test terakhir.
-- Full test/vet dan git diff --check lulus kembali setelah regression test terbaru.
-- 2027-01-02: P1-04 `686c2b9`; P1-05 `e415f02` + `86d4ef0`; P1-07 `86d4ef0`; auxiliary/prompt fixes `ce0ea0a`. Full test/vet/diff check, provider/MCP/tools race, make install lulus.
-- P1-06/P1-08 tidak selesai penuh; jangan klaim DONE atau pindah Active Phase ke P2. Trust classification, approval/secret isolation, dan injection regression tidak dikerjakan.
-- Jangan kerjakan P2/P3 di sesi yang sama dengan P1.
+- Current active task: **APO-P2-01** (belum dimulai; P1 sudah selesai penuh).
+- 2027-01-02: P1-06/P1-08 selesai di `f7282cc`. Full `go test ./...`, `go vet ./...`, race `mcp/tools/agent/prompt`, build, `make install`, dan `git diff --check` lulus.
+- Jangan kerjakan P3 di sesi yang sama dengan P2.
 - Setelah tiap task selesai: update checkbox + tulis commit hash + catatan singkat di bawah ini.
-- Setelah seluruh P1 selesai: ubah status P1 menjadi `DONE`, set `Active Phase: P2`, lalu berhenti.
+- Setelah seluruh P2 selesai: ubah status P2 menjadi `DONE`, set `Active Phase: P3`, lalu berhenti.
 
 ## Session log (ringkas, terbaru di atas)
 
+- 2027-01-02 — P1 selesai 8/8. P1-06/P1-08 di `f7282cc`; full test/vet/race/build/make install/diff check lulus. Active Phase dipindah ke P2; P2/P3 belum dikerjakan.
 - 2026-01-02 — P0 selesai (`4983438`) + `/connect` auto-detect/live catalog + `/model` grouped search (`0b76cc5`). Working tree clean. Next: mulai P1-01.
