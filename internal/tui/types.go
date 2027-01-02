@@ -34,6 +34,7 @@ type Options struct {
 	Agent                *agent.Agent
 	Queue                *agent.PromptQueue
 	Store                *db.Store
+	Locks                *tools.FileLockMap
 	Config               config.Config
 	MCPClient            mcp.Client
 	ProjectRoot          string

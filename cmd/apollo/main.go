@@ -343,6 +343,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdinTTY bool, std
 		Agent:            ag,
 		Queue:            queue,
 		Store:            store,
+		Locks:            locks,
 		Config:           cfg,
 		MCPClient:        mcpClient,
 		ProjectRoot:      projectRoot,

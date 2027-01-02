@@ -581,7 +581,8 @@ func cmdUndo(m *Model, rest string) (SlashActionOutcome, error) {
 			}
 			fmt.Fprintf(&b, "- turn %d: %d file(s), %s\n", turn, len(snaps), strings.Join(paths, ", "))
 		}
-		b.WriteString("Use /undo <turn> or /undo (latest) to roll back a turn.")
+		b.WriteString("Use /undo <turn> or /undo (latest) to roll back a turn.\n")
+		b.WriteString(undoScopeNotice)
 		return SlashActionOutcome{Handled: true, Notice: strings.TrimSpace(b.String())}, nil
 	}
 
@@ -612,30 +613,70 @@ func cmdUndo(m *Model, rest string) (SlashActionOutcome, error) {
 			root = wd
 		}
 	}
-	restored, err := restoreTurnSnapshots(root, snaps)
+	restored, err := restoreTurnSnapshots(root, snaps, m.opts.Locks)
 	if err != nil {
-		return SlashActionOutcome{Handled: true, IsError: true, Notice: fmt.Sprintf("Undo turn %d failed: %v", target, err)}, nil
+		return SlashActionOutcome{Handled: true, IsError: true, Notice: fmt.Sprintf("Undo turn %d failed: %v\nSnapshots were kept so you can retry. %s", target, err, undoScopeNotice)}, nil
 	}
 	if err := m.opts.Store.DeleteSnapshots(m.sessionID, target); err != nil {
 		return SlashActionOutcome{Handled: true, IsError: true, Notice: "Files restored but failed to clear snapshots: " + err.Error()}, nil
 	}
 	return SlashActionOutcome{
 		Handled: true,
-		Notice:  fmt.Sprintf("Undid turn %d: restored %d file(s) (%s).", target, len(restored), strings.Join(restored, ", ")),
+		Notice:  fmt.Sprintf("Undid turn %d: restored %d file(s) (%s). %s", target, len(restored), strings.Join(restored, ", "), undoScopeNotice),
 	}, nil
 }
 
-func restoreTurnSnapshots(root string, snaps []db.Snapshot) ([]string, error) {
+const undoScopeNotice = "Scope: /undo only restores files tracked by Apollo's write_file/edit_file tools. Shell/bash changes, MCP tools, and edits made outside Apollo are not undone."
+
+// restoreWriteFile/restoreRemoveFile are variables so tests can inject faults
+// during multi-file restore and assert rollback/partial reporting behavior.
+var (
+	restoreWriteFile  = tools.AtomicWriteFile
+	restoreRemoveFile = os.Remove
+)
+
+type restoreBackup struct {
+	target  string
+	display string
+	existed bool
+	content []byte
+	mode    os.FileMode
+}
+
+func restoreTurnSnapshots(root string, snaps []db.Snapshot, lockMaps ...*tools.FileLockMap) ([]string, error) {
 	// Resolve and validate every target before mutating any file so an unsafe
 	// path in a later snapshot cannot leave earlier files half-restored.
 	targets := make([]string, len(snaps))
+	lockKeys := make([]string, len(snaps))
+	var boundary *tools.Boundary
+	if strings.TrimSpace(root) != "" {
+		if b, boundaryErr := tools.NewBoundary(root); boundaryErr == nil {
+			boundary = b
+		}
+	}
 	for i, snap := range snaps {
 		target, err := snapshotTargetPath(root, snap.Path)
 		if err != nil {
 			return nil, err
 		}
+		if boundary != nil {
+			// Tools lock and mutate canonical paths; using the same resolution
+			// here coordinates /undo with concurrent write_file/edit_file calls
+			// and prevents symlink aliases from bypassing file locks.
+			canonical, _, _, resolveErr := boundary.Resolve(snap.Path)
+			if resolveErr != nil {
+				return nil, fmt.Errorf("resolve snapshot path %q: %w", snap.Path, resolveErr)
+			}
+			target = canonical
+		}
 		if strings.TrimSpace(root) != "" {
-			rootAbs, absErr := filepath.Abs(root)
+			var rootAbs string
+			var absErr error
+			if boundary != nil {
+				rootAbs = boundary.Root()
+			} else {
+				rootAbs, absErr = filepath.Abs(root)
+			}
 			targetAbs, tErr := filepath.Abs(target)
 			if absErr == nil && tErr == nil {
 				rel, relErr := filepath.Rel(rootAbs, targetAbs)
@@ -649,26 +690,99 @@ func restoreTurnSnapshots(root string, snaps []db.Snapshot) ([]string, error) {
 			}
 		}
 		targets[i] = target
+		lockKeys[i] = target
 	}
+
+	var lockMap *tools.FileLockMap
+	for _, candidate := range lockMaps {
+		if candidate != nil {
+			lockMap = candidate
+			break
+		}
+	}
+	if lockMap != nil {
+		unlock := lockMap.LockMany(lockKeys)
+		defer unlock()
+	}
+
+	// Capture the current state of every target before mutating anything so a
+	// mid-restore failure can roll the filesystem back to its exact prior state.
+	backups := make([]restoreBackup, len(snaps))
+	for i, target := range targets {
+		backup := restoreBackup{target: target, display: snaps[i].Path}
+		info, statErr := os.Stat(target)
+		switch {
+		case statErr == nil:
+			if info.IsDir() {
+				return nil, fmt.Errorf("restore %s: target is a directory", snaps[i].Path)
+			}
+			content, readErr := os.ReadFile(target)
+			if readErr != nil {
+				return nil, fmt.Errorf("backup %s before restore: %w", snaps[i].Path, readErr)
+			}
+			backup.existed = true
+			backup.content = content
+			backup.mode = info.Mode().Perm()
+		case os.IsNotExist(statErr):
+			backup.existed = false
+		default:
+			return nil, fmt.Errorf("backup %s before restore: %w", snaps[i].Path, statErr)
+		}
+		backups[i] = backup
+	}
+
 	restored := make([]string, 0, len(snaps))
 	for i, snap := range snaps {
 		target := targets[i]
+		var applyErr error
 		if snap.Exists {
 			mode := os.FileMode(snap.Mode)
 			if mode == 0 {
 				mode = 0644
 			}
-			if err := tools.AtomicWriteFile(target, snap.Content, mode); err != nil {
-				return restored, fmt.Errorf("restore %s: %w", snap.Path, err)
-			}
+			applyErr = restoreWriteFile(target, snap.Content, mode)
 		} else {
-			if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
-				return restored, fmt.Errorf("remove %s: %w", snap.Path, err)
+			if err := restoreRemoveFile(target); err != nil && !os.IsNotExist(err) {
+				applyErr = err
 			}
+		}
+		if applyErr != nil {
+			failures := rollbackRestored(backups[:i])
+			if len(failures) == 0 {
+				if i > 0 {
+					return nil, fmt.Errorf("restore %s: %w (rolled back %d previously restored file(s))", snap.Path, applyErr, i)
+				}
+				return nil, fmt.Errorf("restore %s: %w", snap.Path, applyErr)
+			}
+			return nil, fmt.Errorf("partial restore: restore %s failed: %w; rollback succeeded for %d file(s), rollback failed for: %s", snap.Path, applyErr, i-len(failures), strings.Join(failures, "; "))
 		}
 		restored = append(restored, snap.Path)
 	}
 	return restored, nil
+}
+
+// rollbackRestored restores backups in reverse order and returns descriptions
+// of any paths whose rollback failed. Successfully rolled-back paths are
+// excluded so callers can report the exact remaining partial state.
+func rollbackRestored(backups []restoreBackup) []string {
+	var failures []string
+	for i := len(backups) - 1; i >= 0; i-- {
+		b := backups[i]
+		if b.existed {
+			mode := b.mode
+			if mode == 0 {
+				mode = 0644
+			}
+			if err := restoreWriteFile(b.target, b.content, mode); err != nil {
+				failures = append(failures, fmt.Sprintf("%s (%v)", b.display, err))
+			}
+			continue
+		}
+		if err := restoreRemoveFile(b.target); err != nil && !os.IsNotExist(err) {
+			failures = append(failures, fmt.Sprintf("%s (%v)", b.display, err))
+		}
+	}
+	return failures
 }
 
 func snapshotTargetPath(root, snapPath string) (string, error) {

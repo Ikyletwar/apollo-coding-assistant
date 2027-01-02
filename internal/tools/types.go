@@ -6,6 +6,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"sort"
 	"strings"
 	"sync"
 
@@ -269,6 +270,35 @@ func (m *FileLockMap) Lock(canonicalPath string) func() {
 
 	lk.Lock()
 	return lk.Unlock
+}
+
+// LockMany acquires per-path mutexes in sorted canonical order and returns a
+// single unlock function. Duplicate paths are acquired once so multi-file
+// operations cannot deadlock themselves or peers that lock in sorted order.
+func (m *FileLockMap) LockMany(canonicalPaths []string) func() {
+	if m == nil || len(canonicalPaths) == 0 {
+		return func() {}
+	}
+	paths := make([]string, 0, len(canonicalPaths))
+	seen := make(map[string]bool, len(canonicalPaths))
+	for _, p := range canonicalPaths {
+		p = strings.TrimSpace(p)
+		if p == "" || seen[p] {
+			continue
+		}
+		seen[p] = true
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	unlocks := make([]func(), 0, len(paths))
+	for _, p := range paths {
+		unlocks = append(unlocks, m.Lock(p))
+	}
+	return func() {
+		for i := len(unlocks) - 1; i >= 0; i-- {
+			unlocks[i]()
+		}
+	}
 }
 
 // Tool defines an executable tool exposed to the agent and TUI.

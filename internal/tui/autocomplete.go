@@ -29,7 +29,7 @@ func DefaultSlashCommands() []SlashCommandMeta {
 		{Name: "/think", Usage: "/think [level]", Description: "Pick or set auto-detected thinking level"},
 		{Name: "/compact", Usage: "/compact", Description: "Compact conversation context now"},
 		{Name: "/usage", Usage: "/usage", Description: "Show session token usage and context window breakdown"},
-		{Name: "/undo", Usage: "/undo [list|<turn>]", Description: "Undo file edits from a turn"},
+		{Name: "/undo", Usage: "/undo [list|<turn>]", Description: "Undo tracked Apollo file edits from a turn (not shell changes)"},
 		{Name: "/pin", Usage: "/pin <note> | /pin list | /pin clear", Description: "Manage pinned session instructions"},
 		{Name: "/init", Usage: "/init", Description: "Generate project AGENT.md"},
 		{Name: "/skills", Usage: "/skills [name]", Description: "List or load SKILL.md skills"},
