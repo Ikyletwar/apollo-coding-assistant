@@ -35,7 +35,7 @@ Source audit: `/home/nihongo/.opencode/plan/apollo-production-audit-roadmap.md`
 |---|---|---|---|
 | P0 — Production safety/correctness blockers | DONE | 6/6 | Selesai di `4983438`; lanjut hardening `/connect` + live catalog |
 | P1 — Production hardening | DONE | 8/8 | Selesai di `f7282cc`/`43eda86`; lanjut P2 |
-| P2 — Quality, efficiency, operational robustness | ACTIVE | 1/5 | APO-P2-01 selesai di `e932f10`; lanjut APO-P2-02 |
+| P2 — Quality, efficiency, operational robustness | ACTIVE | 2/5 | APO-P2-02 selesai di `131883e`; lanjut APO-P2-03 |
 | P3 — Polish and documentation | LOCKED | 0/2 | Jangan mulai sebelum P2 selesai |
 
 ## Completed Phase: P1 — Production hardening
@@ -78,7 +78,7 @@ Source audit: `/home/nihongo/.opencode/plan/apollo-production-audit-roadmap.md`
 - [x] **APO-P2-01 — Session-lifetime read deduplication** — 2027-01-02; `e932f10`; session-scoped read cache persists across turns, per-call context forks keep fresh snapshots, writes/edit invalidate, and New/RestoreSession clear cache.
   - Simpan satu session-scoped tool context/read cache di Agent/runtime; snapshot turn/mode/approval tetap per call; invalidate saat write/edit; cek mtime/digest; reset saat session switch/new.
   - Accept: read berulang lintas turn dedup; file berubah fresh; reset bersihkan cache. Test multi-turn fake provider + race.
-- [ ] **APO-P2-02 — Canonical parallel conflict keys + deterministic ordering**
+- [x] **APO-P2-02 — Canonical parallel conflict keys + deterministic ordering** — 2027-01-02; `131883e`; scheduler resolves file paths through Boundary, shares shell policy, preserves submission order for canonical aliases while keeping independent paths parallel.
   - Resolve path via Boundary sebelum conflict key; kirim key kanonik ke scheduler; policy shell bersama; urutan deterministik untuk resource sama.
   - Accept: relative/absolute/symlink alias diserialisasi sesuai urutan submit; path independen tetap paralel. Test scheduler barrier + alias + race.
 - [ ] **APO-P2-03 — Undo atomicity, locking, scope reporting**
@@ -102,7 +102,8 @@ Source audit: `/home/nihongo/.opencode/plan/apollo-production-audit-roadmap.md`
 
 ## Handoff for next session
 
-- Current active task: **APO-P2-02** (P2-01 selesai di `e932f10`).
+- Current active task: **APO-P2-03** (P2-02 selesai di `131883e`).
+- 2027-01-02: APO-P2-02 selesai di `131883e`. Canonical alias ordering/independent concurrency + race `tools`/`agent`/`tui` lulus.
 - 2027-01-02: APO-P2-01 selesai di `e932f10`. Multi-turn read dedup/fresh/reset test + race `agent`/`tools` lulus.
 - 2027-01-02: P1-06/P1-08 selesai di `f7282cc`. Full `go test ./...`, `go vet ./...`, race `mcp/tools/agent/prompt`, build, `make install`, dan `git diff --check` lulus.
 - Jangan kerjakan P3 di sesi yang sama dengan P2.
@@ -111,6 +112,7 @@ Source audit: `/home/nihongo/.opencode/plan/apollo-production-audit-roadmap.md`
 
 ## Session log (ringkas, terbaru di atas)
 
+- 2027-01-02 — APO-P2-02 selesai (`131883e`): canonical parallel conflict keys via Boundary + shared shell policy + deterministic alias order. Lanjut P2-03.
 - 2027-01-02 — APO-P2-01 selesai (`e932f10`): session-scoped read dedup cache di Agent dengan fork snapshot per call + reset lifecycle. Lanjut P2-02.
 - 2027-01-02 — P1 selesai 8/8. P1-06/P1-08 di `f7282cc`; status P1 DONE + Active Phase P2 di `43eda86`; full test/vet/race/build/make install/diff check lulus. Active Phase dipindah ke P2; P2/P3 belum dikerjakan.
 - 2026-01-02 — P0 selesai (`4983438`) + `/connect` auto-detect/live catalog + `/model` grouped search (`0b76cc5`). Working tree clean. Next: mulai P1-01.
