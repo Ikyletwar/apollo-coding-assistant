@@ -319,22 +319,17 @@ func (t *TaskTool) Execute(ctx context.Context, sess *SessionContext, args json.
 
 func newChildSubagentContext(parent *SessionContext) *SessionContext {
 	if parent == nil {
-		return &SessionContext{
-			Mode:  ModeNormal,
-			Depth: MaxSubagentDepth,
-			reads: make(map[string]FileReadState),
-		}
+		child := NewSessionContext("", 0, ModeNormal, nil, nil)
+		child.Depth = MaxSubagentDepth
+		return child
 	}
-	child := &SessionContext{
-		SessionID: parent.SessionID,
-		Turn:      parent.Turn,
-		Mode:      parent.getMode(),
-		Approve:   parent.Approve,
-		Snapshots: parent.Snapshots,
-		Depth:     parent.Depth + 1,
-		reads:     make(map[string]FileReadState),
-	}
-	child.SetSecretValues(parent.getSecretValues())
+	parent.mu.RLock()
+	sessionID, turn, depth, snaps, approve := parent.SessionID, parent.Turn, parent.Depth, parent.Snapshots, parent.Approve
+	secrets := append([]string(nil), parent.secretValues...)
+	parent.mu.RUnlock()
+	child := NewSessionContext(sessionID, turn, parent.getMode(), approve, snaps)
+	child.Depth = depth + 1
+	child.SetSecretValues(secrets)
 	return child
 }
 

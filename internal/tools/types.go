@@ -71,6 +71,15 @@ type FileReadState struct {
 	LineCount   int
 }
 
+type readStateStore struct {
+	mu      sync.RWMutex
+	entries map[string]FileReadState
+}
+
+func newReadStateStore() *readStateStore {
+	return &readStateStore{entries: make(map[string]FileReadState)}
+}
+
 // SessionContext holds per-session execution state shared across tool calls.
 type SessionContext struct {
 	SessionID string
@@ -81,7 +90,7 @@ type SessionContext struct {
 	Depth     int
 
 	mu           sync.RWMutex
-	reads        map[string]FileReadState
+	reads        *readStateStore
 	secretValues []string
 }
 
@@ -97,8 +106,41 @@ func NewSessionContext(sessionID string, turn int64, mode PermissionMode, approv
 		Approve:   approve,
 		Snapshots: snapshots,
 		Depth:     0,
-		reads:     make(map[string]FileReadState),
+		reads:     newReadStateStore(),
 	}
+}
+
+// ForkForCall returns a per-call execution snapshot that shares the session's
+// read-dedup cache while taking its own turn, mode, approval, and snapshot
+// bindings. This lets one session lifetime reuse read fingerprints across turns
+// without letting stale per-call metadata leak between concurrent batches.
+func (s *SessionContext) ForkForCall(turn int64, mode PermissionMode, approve ApprovalFunc, snapshots SnapshotRecorder) *SessionContext {
+	if mode == "" {
+		mode = ModeNormal
+	}
+	if s == nil {
+		return NewSessionContext("", turn, mode, approve, snapshots)
+	}
+	s.mu.RLock()
+	sessionID := s.SessionID
+	depth := s.Depth
+	secrets := append([]string(nil), s.secretValues...)
+	reads := s.reads
+	s.mu.RUnlock()
+	if reads == nil {
+		reads = newReadStateStore()
+	}
+	clone := &SessionContext{
+		SessionID: sessionID,
+		Turn:      turn,
+		Mode:      mode,
+		Approve:   approve,
+		Snapshots: snapshots,
+		Depth:     depth,
+		reads:     reads,
+	}
+	clone.SetSecretValues(secrets)
+	return clone
 }
 
 func (s *SessionContext) getMode() PermissionMode {
@@ -157,8 +199,14 @@ func (s *SessionContext) getReadState(key string) (FileReadState, bool) {
 		return FileReadState{}, false
 	}
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	st, ok := s.reads[key]
+	reads := s.reads
+	s.mu.RUnlock()
+	if reads == nil {
+		return FileReadState{}, false
+	}
+	reads.mu.RLock()
+	defer reads.mu.RUnlock()
+	st, ok := reads.entries[key]
 	return st, ok
 }
 
@@ -167,20 +215,32 @@ func (s *SessionContext) setReadState(key string, st FileReadState) {
 		return
 	}
 	s.mu.Lock()
-	s.reads[key] = st
+	if s.reads == nil {
+		s.reads = newReadStateStore()
+	}
+	reads := s.reads
 	s.mu.Unlock()
+	reads.mu.Lock()
+	reads.entries[key] = st
+	reads.mu.Unlock()
 }
 
 func (s *SessionContext) invalidatePath(canonicalPath string) {
 	if s == nil {
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	reads := s.reads
+	s.mu.RUnlock()
+	if reads == nil {
+		return
+	}
+	reads.mu.Lock()
+	defer reads.mu.Unlock()
 	prefix := canonicalPath + "\x00"
-	for k := range s.reads {
+	for k := range reads.entries {
 		if k == canonicalPath || len(k) > len(prefix) && k[:len(prefix)] == prefix {
-			delete(s.reads, k)
+			delete(reads.entries, k)
 		}
 	}
 }

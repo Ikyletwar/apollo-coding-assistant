@@ -88,6 +88,7 @@ type Agent struct {
 	lastPersistID    int64
 	lastVerification *VerificationReport
 	secretValues     []string
+	sessionCtx       *tools.SessionContext
 	mu               sync.Mutex
 }
 
@@ -361,6 +362,7 @@ func (a *Agent) NewSession(sessionID string) {
 	a.cfg.Ledger.Reset()
 	a.lastPersistID = 0
 	a.lastVerification = nil
+	a.sessionCtx = nil
 	a.mu.Unlock()
 }
 
@@ -384,6 +386,7 @@ func (a *Agent) RestoreSession(sessionID string, messages []provider.Message, pi
 	a.cfg.Ledger.Reset()
 	a.lastPersistID = lastPersistID
 	a.lastVerification = nil
+	a.sessionCtx = nil
 	a.mu.Unlock()
 }
 
@@ -497,14 +500,22 @@ func (a *Agent) buildSessionContext(turn int64) *tools.SessionContext {
 	a.mu.Lock()
 	approve := a.cfg.Approve
 	secrets := append([]string(nil), a.secretValues...)
+	mode := a.permissionMode
+	if mode == "" {
+		mode = tools.ModeNormal
+	}
+	sessionID := a.cfg.SessionID
+	store := a.cfg.Store
+	var snapshots tools.SnapshotRecorder
+	if store != nil {
+		snapshots = store
+	}
+	if a.sessionCtx == nil || a.sessionCtx.SessionID != sessionID {
+		a.sessionCtx = tools.NewSessionContext(sessionID, turn, mode, approve, snapshots)
+	}
+	base := a.sessionCtx
 	a.mu.Unlock()
-	sess := tools.NewSessionContext(
-		a.cfg.SessionID,
-		turn,
-		a.currentPermissionMode(),
-		approve,
-		a.cfg.Store,
-	)
+	sess := base.ForkForCall(turn, mode, approve, snapshots)
 	sess.SetSecretValues(secrets)
 	return sess
 }

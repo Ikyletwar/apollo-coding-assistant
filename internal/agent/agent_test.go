@@ -150,6 +150,118 @@ func (g *gatedBashTool) Execute(ctx context.Context, sess *tools.SessionContext,
 	return g.inner.Execute(ctx, sess, args)
 }
 
+func TestSessionLifetimeReadDedupAcrossTurnsAndReset(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "note.txt")
+	if err := os.WriteFile(target, []byte("alpha\nbeta\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	boundary, err := tools.NewBoundary(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	locks := tools.NewFileLockMap()
+	reg, err := tools.NewDefaultPhase5Registry(boundary, locks, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	prov := &scriptedProvider{
+		fn: func(_ context.Context, _ int, req provider.ChatRequest) ([]provider.StreamEvent, error) {
+			if len(req.Messages) == 0 {
+				return nil, fmt.Errorf("expected messages")
+			}
+			last := req.Messages[len(req.Messages)-1]
+			if last.Role == provider.RoleUser {
+				text := last.Content
+				if strings.HasPrefix(text, "WRITE:") {
+					args, _ := json.Marshal(map[string]string{
+						"path":    "note.txt",
+						"content": strings.TrimPrefix(text, "WRITE:"),
+					})
+					return []provider.StreamEvent{
+						{Type: provider.EventToolCall, ToolCall: &provider.ToolCall{ID: "w", Name: "write_file", Arguments: args}},
+						{Type: provider.EventDone},
+					}, nil
+				}
+				return []provider.StreamEvent{
+					{Type: provider.EventToolCall, ToolCall: &provider.ToolCall{ID: "r", Name: "read_file", Arguments: json.RawMessage(`{"path":"note.txt"}`)}},
+					{Type: provider.EventDone},
+				}, nil
+			}
+			return []provider.StreamEvent{
+				{Type: provider.EventTextDelta, Delta: "done"},
+				{Type: provider.EventDone},
+			}, nil
+		},
+	}
+
+	ag := New(Config{
+		Provider:       prov,
+		Registry:       reg,
+		Boundary:       boundary,
+		Locks:          locks,
+		SessionID:      "sess-read",
+		ActiveModel:    "m",
+		PermissionMode: tools.ModeYOLO,
+	})
+	latestRead := func() string {
+		msgs := ag.Messages()
+		for i := len(msgs) - 1; i >= 0; i-- {
+			if msgs[i].Role == provider.RoleTool && len(msgs[i].ToolResults) > 0 {
+				return msgs[i].ToolResults[len(msgs[i].ToolResults)-1].Content
+			}
+		}
+		return ""
+	}
+
+	runRead := func() string {
+		t.Helper()
+		if _, err := ag.Run(context.Background(), "read note", nil); err != nil {
+			t.Fatal(err)
+		}
+		return latestRead()
+	}
+
+	if got := runRead(); !strings.Contains(got, "1 | alpha") || strings.Contains(got, "Deduplicated read") {
+		t.Fatalf("first read should return fresh content, got %q", got)
+	}
+	if got := runRead(); !strings.Contains(got, "Deduplicated read") {
+		t.Fatalf("second turn read should dedup across turns, got %q", got)
+	}
+
+	if err := os.WriteFile(target, []byte("changed\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if got := runRead(); !strings.Contains(got, "1 | changed") || strings.Contains(got, "Deduplicated read") {
+		t.Fatalf("external modification should return fresh content, got %q", got)
+	}
+	if got := runRead(); !strings.Contains(got, "Deduplicated read") {
+		t.Fatalf("unchanged read after refresh should dedup, got %q", got)
+	}
+
+	ag.NewSession("sess-other")
+	if got := runRead(); !strings.Contains(got, "1 | changed") || strings.Contains(got, "Deduplicated read") {
+		t.Fatalf("NewSession should clear read cache, got %q", got)
+	}
+	if got := runRead(); !strings.Contains(got, "Deduplicated read") {
+		t.Fatalf("new session should cache its own reads, got %q", got)
+	}
+
+	ag.RestoreSession("sess-restored", nil, nil, 1)
+	if got := runRead(); !strings.Contains(got, "1 | changed") || strings.Contains(got, "Deduplicated read") {
+		t.Fatalf("RestoreSession should clear read cache, got %q", got)
+	}
+
+	// A same-session write invalidates the cached read so the next read is fresh.
+	if _, err := ag.Run(context.Background(), "WRITE:written\n", nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := runRead(); !strings.Contains(got, "1 | written") || strings.Contains(got, "Deduplicated read") {
+		t.Fatalf("write_file should invalidate cached read, got %q", got)
+	}
+}
+
 func TestPromptQueuePopAndMidStreamInjection(t *testing.T) {
 	q := NewPromptQueue()
 	if !q.Enqueue("1", "first") || !q.Enqueue("2", "second") || !q.Enqueue("3", "third") {
