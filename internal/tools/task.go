@@ -251,6 +251,7 @@ func (t *TaskTool) Execute(ctx context.Context, sess *SessionContext, args json.
 		{Role: provider.RoleUser, Content: promptText},
 	}
 
+	mutated := false
 	for iter := 1; iter <= maxIterations; iter++ {
 		if err := ctx.Err(); err != nil {
 			return ExecResult{
@@ -261,7 +262,8 @@ func (t *TaskTool) Execute(ctx context.Context, sess *SessionContext, args json.
 		}
 
 		resp, err := t.runner.RunTurn(ctx, SubagentTurnRequest{
-			Model:        model,
+			Provider:     modelProvider(model),
+			Model:        modelName(model),
 			SystemPrompt: sysPrompt,
 			Messages:     cloneMessages(msgs),
 			Tools:        allowedTools,
@@ -277,13 +279,13 @@ func (t *TaskTool) Execute(ctx context.Context, sess *SessionContext, args json.
 		if len(resp.ToolCalls) == 0 {
 			finalText := strings.TrimSpace(resp.Text)
 			if finalText == "" {
-				finalText = "(sub-agent completed with no text output)"
+				return ExecResult{IsError: true, Output: "sub-agent returned empty output", Summary: fmt.Sprintf("Task (%s) empty response", subMode)}, nil
 			}
 			finalText = LimitToolOutput(finalText, DefaultToolOutputTokenLimit)
 			return ExecResult{
 				Output:  finalText,
 				Summary: fmt.Sprintf("Task (%s, %d/%d iters)", subMode, iter, maxIterations),
-				Mutated: subMode == SubagentWorker,
+				Mutated: mutated,
 			}, nil
 		}
 
@@ -293,7 +295,8 @@ func (t *TaskTool) Execute(ctx context.Context, sess *SessionContext, args json.
 			ToolCalls: append([]provider.ToolCall(nil), resp.ToolCalls...),
 		})
 
-		results := t.executeToolCallsParallel(ctx, childSess, resp.ToolCalls, allowedMap)
+		results, changed := t.executeToolCallsParallel(ctx, childSess, resp.ToolCalls, allowedMap)
+		mutated = mutated || changed
 		msgs = append(msgs, provider.Message{
 			Role:        provider.RoleTool,
 			ToolResults: results,
@@ -305,6 +308,22 @@ func (t *TaskTool) Execute(ctx context.Context, sess *SessionContext, args json.
 		Output:  fmt.Sprintf("sub-agent reached maximum iteration limit (%d) without a final response", maxIterations),
 		Summary: fmt.Sprintf("Task (%s) max %d iters", subMode, maxIterations),
 	}, nil
+}
+
+func modelProvider(model string) string {
+	parts := strings.SplitN(strings.TrimSpace(model), "/", 2)
+	if len(parts) == 2 {
+		return parts[0]
+	}
+	return ""
+}
+
+func modelName(model string) string {
+	parts := strings.SplitN(strings.TrimSpace(model), "/", 2)
+	if len(parts) == 2 {
+		return parts[1]
+	}
+	return strings.TrimSpace(model)
 }
 
 func newChildSubagentContext(parent *SessionContext) *SessionContext {
@@ -381,7 +400,7 @@ func (t *TaskTool) executeToolCallsParallel(
 	childSess *SessionContext,
 	calls []provider.ToolCall,
 	allowedMap map[string]Tool,
-) []provider.ToolResult {
+) ([]provider.ToolResult, bool) {
 	results := make([]provider.ToolResult, len(calls))
 	t.mu.RLock()
 	limit := t.maxParallelToolCalls
@@ -404,7 +423,11 @@ func (t *TaskTool) executeToolCallsParallel(
 			IsError:    outcome.ExecResult.IsError,
 		}
 	}
-	return results
+	mutated := false
+	for _, outcome := range outcomes {
+		mutated = mutated || outcome.ExecResult.Mutated
+	}
+	return results, mutated
 }
 
 func cloneMessages(in []provider.Message) []provider.Message {
