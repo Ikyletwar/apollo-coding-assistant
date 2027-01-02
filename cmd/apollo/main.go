@@ -182,6 +182,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdinTTY bool, std
 		cache := loadModelCatalogCache(modelCatalogCachePath(globalDir))
 		catalogs := catalogsFromModelCache(cache)
 		cfg.DetectedContextWindows = mergeDetectedContextWindows(cfg.DetectedContextWindows, flattenCatalogContextWindows(catalogs))
+		cfg.DetectedThinking = copyDetectedThinking(flattenCatalogThinking(catalogs))
 		initialModelOptions = buildModelOptionsFromCatalogs(cfg, providerName, model, catalogs)
 		modelRefresher = newModelCatalogRefresher(globalDir)
 	}
@@ -454,8 +455,11 @@ func resolveActiveModel(cfg config.Config) (string, string, error) {
 }
 
 type fetchedProviderModel struct {
-	ID            string `json:"id"`
-	ContextWindow int    `json:"context_window,omitempty"`
+	ID               string   `json:"id"`
+	ContextWindow    int      `json:"context_window,omitempty"`
+	Reasoning        *bool    `json:"reasoning,omitempty"`
+	ReasoningOptions []string `json:"reasoning_options,omitempty"`
+	ReasoningToggle  *bool    `json:"reasoning_toggle,omitempty"`
 }
 
 func fetchProviderModels(ctx context.Context, providerName string, p config.Provider) []string {
@@ -552,12 +556,103 @@ func fetchProviderModelDetailsWithError(ctx context.Context, providerName string
 		if id == "" {
 			continue
 		}
-		out = append(out, fetchedProviderModel{
-			ID:            id,
-			ContextWindow: extractContextWindow(raw),
-		})
+		reasoning, options, toggle, hasReasoning := extractReasoningMetadata(raw)
+		model := fetchedProviderModel{
+			ID:               id,
+			ContextWindow:    extractContextWindow(raw),
+			ReasoningOptions: normalizeReasoningOptions(options),
+		}
+		if hasReasoning {
+			model.Reasoning = reasoning
+			model.ReasoningToggle = toggle
+		}
+		if len(model.ReasoningOptions) > 0 && model.Reasoning == nil {
+			v := true
+			model.Reasoning = &v
+		}
+		out = append(out, model)
 	}
 	return out, nil
+}
+
+func extractReasoningMetadata(entry map[string]any) (reasoning *bool, options []string, toggle *bool, present bool) {
+	if entry == nil {
+		return nil, nil, nil, false
+	}
+	maps := []map[string]any{entry}
+	for _, nestedKey := range []string{"capabilities", "metadata", "model_info", "architecture"} {
+		if nested, ok := entry[nestedKey].(map[string]any); ok {
+			maps = append(maps, nested)
+		}
+	}
+	for _, candidate := range maps {
+		if reasoning == nil {
+			for _, key := range []string{"reasoning", "supports_reasoning"} {
+				if v, ok := candidate[key].(bool); ok {
+					copied := v
+					reasoning = &copied
+					present = true
+					break
+				}
+			}
+		}
+		if toggle == nil {
+			for _, key := range []string{"reasoning_toggle", "supports_reasoning_toggle", "reasoning_switch"} {
+				if v, ok := candidate[key].(bool); ok {
+					copied := v
+					toggle = &copied
+					present = true
+					break
+				}
+			}
+		}
+		if len(options) == 0 {
+			for _, key := range []string{"reasoning_options", "supported_reasoning_levels", "reasoning_levels", "thinking_levels"} {
+				raw, ok := candidate[key]
+				if !ok {
+					continue
+				}
+				parsed := stringListValue(raw)
+				if len(parsed) > 0 {
+					options = parsed
+					present = true
+					break
+				}
+			}
+		}
+	}
+	return reasoning, options, toggle, present
+}
+
+func stringListValue(v any) []string {
+	switch values := v.(type) {
+	case []any:
+		out := make([]string, 0, len(values))
+		for _, item := range values {
+			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+				out = append(out, strings.TrimSpace(s))
+			}
+		}
+		return out
+	case []string:
+		out := make([]string, 0, len(values))
+		for _, s := range values {
+			if strings.TrimSpace(s) != "" {
+				out = append(out, strings.TrimSpace(s))
+			}
+		}
+		return out
+	case string:
+		var out []string
+		for _, part := range strings.Split(values, ",") {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
 }
 
 func applyDetectedContextWindows(cfg *config.Config, models []fetchedProviderModel) {
@@ -1003,7 +1098,7 @@ func (r *providerSubagentRunner) RunTurn(ctx context.Context, req tools.Subagent
 		Tools:           req.Tools,
 		ThinkingLevel:   provider.ThinkingNone,
 		MaxTokens:       r.cfg.EffectiveMaxOutputTokens(model, 8192),
-		ThinkingProfile: r.cfg.Models[model],
+		ThinkingProfile: r.cfg.ModelThinkingProfile(model),
 	}
 	if estimate := provider.EstimateRequestTokens(request) + request.MaxTokens; estimate > r.cfg.EffectiveContextWindow(model, 0) {
 		return tools.SubagentTurnResponse{}, fmt.Errorf("sub-agent context window exceeded: %d tokens", estimate)

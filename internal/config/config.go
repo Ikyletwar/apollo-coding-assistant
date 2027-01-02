@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 )
 
@@ -23,6 +24,11 @@ type Config struct {
 	// provider /models endpoint at startup. It is runtime-only and never
 	// persisted to config.json.
 	DetectedContextWindows map[string]int `json:"-"`
+
+	// DetectedThinking carries reasoning capability metadata discovered from a
+	// live provider /models endpoint. It is runtime-only and never persisted to
+	// config.json.
+	DetectedThinking map[string]DetectedThinking `json:"-"`
 
 	// Optional runtime limits and safety configuration. Zero values select
 	// Apollo's built-in safe defaults.
@@ -118,6 +124,16 @@ type MCPServer struct {
 	AllowedTools      []string          `json:"allowed_tools,omitempty"`
 }
 
+// DetectedThinking captures reasoning metadata reported by a provider
+// /models endpoint. Presence of an entry in Config.DetectedThinking indicates
+// the provider explicitly described reasoning support; the zero value then
+// means reasoning is explicitly unsupported.
+type DetectedThinking struct {
+	Reasoning bool     `json:"reasoning,omitempty"`
+	Options   []string `json:"options,omitempty"`
+	Toggle    bool     `json:"reasoning_toggle,omitempty"`
+}
+
 // ThinkingProfile overrides reasoning capabilities and model limits for a
 // model ID. Optional API/capability fields let operator configuration select
 // endpoints (for example an OpenAI /responses or /chat/completions endpoint)
@@ -134,6 +150,139 @@ type ThinkingProfile struct {
 	SupportsStreaming *bool    `json:"supports_streaming,omitempty"`
 }
 
+// modelLookupKeys returns lookup forms for a model ID, from most to least
+// exact. Providers differ in whether catalog IDs include a vendor/provider
+// prefix and in punctuation (for example deepseek-v4.1 vs deepseek-v4-1).
+func modelLookupKeys(model string) []string {
+	trimmed := strings.TrimSpace(model)
+	if trimmed == "" {
+		return nil
+	}
+	lower := strings.ToLower(trimmed)
+	base := lower
+	if i := strings.LastIndex(base, "/"); i >= 0 {
+		base = base[i+1:]
+	}
+	canonical := strings.NewReplacer(".", "", "_", "", "-", "", " ", "").Replace(base)
+	keys := []string{trimmed, lower, base}
+	if canonical != "" && canonical != base {
+		keys = append(keys, canonical)
+	}
+	return keys
+}
+
+func canonicalModelKey(model string) string {
+	keys := modelLookupKeys(model)
+	if len(keys) == 0 {
+		return ""
+	}
+	return keys[len(keys)-1]
+}
+
+func lookupModelProfile(models map[string]ThinkingProfile, model string) (ThinkingProfile, bool) {
+	if len(models) == 0 {
+		return ThinkingProfile{}, false
+	}
+	keys := modelLookupKeys(model)
+	if len(keys) == 0 {
+		return ThinkingProfile{}, false
+	}
+	for _, key := range keys {
+		for name, profile := range models {
+			if strings.TrimSpace(name) == key {
+				return profile, true
+			}
+		}
+	}
+	for _, key := range keys {
+		lowerKey := strings.ToLower(key)
+		for name, profile := range models {
+			if strings.ToLower(strings.TrimSpace(name)) == lowerKey {
+				return profile, true
+			}
+		}
+	}
+	// Match provider/vendor-prefixed keys against unprefixed catalog IDs and
+	// tolerate punctuation variants such as deepseek-v4.1 vs deepseek-v4-1.
+	canonical := canonicalModelKey(model)
+	if canonical == "" {
+		return ThinkingProfile{}, false
+	}
+	names := make([]string, 0, len(models))
+	for name := range models {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if canonicalModelKey(name) == canonical {
+			return models[name], true
+		}
+	}
+	return ThinkingProfile{}, false
+}
+
+func lookupDetectedThinking(detected map[string]DetectedThinking, model string) (DetectedThinking, bool) {
+	if len(detected) == 0 {
+		return DetectedThinking{}, false
+	}
+	keys := modelLookupKeys(model)
+	if len(keys) == 0 {
+		return DetectedThinking{}, false
+	}
+	for _, key := range keys {
+		for name, entry := range detected {
+			if strings.TrimSpace(name) == key {
+				return entry, true
+			}
+		}
+	}
+	for _, key := range keys {
+		lowerKey := strings.ToLower(key)
+		for name, entry := range detected {
+			if strings.ToLower(strings.TrimSpace(name)) == lowerKey {
+				return entry, true
+			}
+		}
+	}
+	canonical := canonicalModelKey(model)
+	names := make([]string, 0, len(detected))
+	for name := range detected {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if canonicalModelKey(name) == canonical {
+			return detected[name], true
+		}
+	}
+	return DetectedThinking{}, false
+}
+
+// ModelThinkingProfile resolves the effective thinking profile for a model.
+// Explicit per-model configuration (including provider/vendor-prefixed alias
+// keys) wins; otherwise reasoning metadata discovered from the provider
+// catalog is converted into concrete levels for the UI and adapters.
+func (c Config) ModelThinkingProfile(model string) ThinkingProfile {
+	profile, _ := lookupModelProfile(c.Models, model)
+	if len(profile.ThinkingLevels) > 0 {
+		return profile
+	}
+	detected, ok := lookupDetectedThinking(c.DetectedThinking, model)
+	if !ok {
+		return profile
+	}
+	switch {
+	case len(detected.Options) > 0:
+		profile.ThinkingLevels = append([]string(nil), detected.Options...)
+	case detected.Reasoning || detected.Toggle:
+		profile.ThinkingLevels = []string{"none", "low", "medium", "high"}
+	default:
+		// The provider explicitly reported that reasoning is unavailable.
+		profile.ThinkingLevels = []string{"none"}
+	}
+	return profile
+}
+
 // EffectiveContextWindow resolves the context window for a model. Explicit
 // per-model configuration wins, then the global config value, then a caller
 // fallback. When no explicit limit is supplied, runtime metadata discovered
@@ -144,13 +293,8 @@ func (c Config) EffectiveContextWindow(model string, fallback int) int {
 	if p, ok := c.Models[key]; ok && p.ContextWindow > 0 {
 		return p.ContextWindow
 	}
-	// Match model IDs case-insensitively when the exact key is absent.
-	if key != "" {
-		for name, p := range c.Models {
-			if strings.EqualFold(strings.TrimSpace(name), key) && p.ContextWindow > 0 {
-				return p.ContextWindow
-			}
-		}
+	if p, ok := lookupModelProfile(c.Models, model); ok && p.ContextWindow > 0 {
+		return p.ContextWindow
 	}
 	if c.ContextWindow > 0 {
 		return c.ContextWindow
@@ -167,6 +311,18 @@ func (c Config) EffectiveContextWindow(model string, fallback int) int {
 				return window
 			}
 		}
+		if canonical := canonicalModelKey(key); canonical != "" {
+			names := make([]string, 0, len(c.DetectedContextWindows))
+			for name := range c.DetectedContextWindows {
+				names = append(names, name)
+			}
+			sort.Strings(names)
+			for _, name := range names {
+				if canonicalModelKey(name) == canonical && c.DetectedContextWindows[name] > 0 {
+					return c.DetectedContextWindows[name]
+				}
+			}
+		}
 	}
 	if window := InferContextWindow(key); window > 0 {
 		return window
@@ -176,7 +332,7 @@ func (c Config) EffectiveContextWindow(model string, fallback int) int {
 
 // EffectiveMaxOutputTokens resolves the max output tokens for a model.
 func (c Config) EffectiveMaxOutputTokens(model string, fallback int) int {
-	if p, ok := c.Models[strings.TrimSpace(model)]; ok && p.MaxOutputTokens > 0 {
+	if p, ok := lookupModelProfile(c.Models, model); ok && p.MaxOutputTokens > 0 {
 		return p.MaxOutputTokens
 	}
 	if c.MaxOutputTokens > 0 {

@@ -1167,6 +1167,26 @@ func (m *Model) modelsRefreshTickCmd() tea.Cmd {
 	})
 }
 
+func detectedThinkingFromOptions(options []ModelOption) map[string]config.DetectedThinking {
+	var detected map[string]config.DetectedThinking
+	for _, option := range options {
+		if option.Thinking == nil {
+			continue
+		}
+		model := strings.TrimSpace(option.Model)
+		if model == "" {
+			continue
+		}
+		if detected == nil {
+			detected = make(map[string]config.DetectedThinking)
+		}
+		entry := *option.Thinking
+		entry.Options = append([]string(nil), entry.Options...)
+		detected[model] = entry
+	}
+	return detected
+}
+
 func (m *Model) applyModelsRefresh(ev ModelsRefreshedMsg) {
 	if len(ev.ContextWindows) > 0 {
 		merged := make(map[string]int, len(m.opts.Config.DetectedContextWindows)+len(ev.ContextWindows))
@@ -1185,6 +1205,13 @@ func (m *Model) applyModelsRefresh(ev ModelsRefreshedMsg) {
 			m.opts.Agent.SetDetectedContextWindows(merged)
 		}
 	}
+	if len(ev.Models) > 0 {
+		detected := detectedThinkingFromOptions(ev.Models)
+		m.opts.Config.DetectedThinking = detected
+		if m.opts.Agent != nil {
+			m.opts.Agent.SetDetectedThinking(detected)
+		}
+	}
 	m.lastModelsRefresh = m.now()
 
 	added, removed, activeNotice, activeNoticeIsError := m.updateModelCatalog(ev.Models)
@@ -1193,6 +1220,11 @@ func (m *Model) applyModelsRefresh(ev ModelsRefreshedMsg) {
 		m.maxContext = m.opts.Agent.EffectiveMaxContextTokens(m.activeModel)
 	} else {
 		m.maxContext = m.opts.Config.EffectiveContextWindow(m.activeModel, m.maxContext)
+	}
+	if !m.thinkingLevelAvailable(m.thinkingLevel) {
+		if levels := m.availableThinkingLevels(); len(levels) > 0 {
+			m.setThinkingLevel(levels[0])
+		}
 	}
 
 	switch {

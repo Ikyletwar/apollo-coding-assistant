@@ -310,6 +310,24 @@ func (a *Agent) SetDetectedContextWindows(windows map[string]int) {
 	a.mu.Unlock()
 }
 
+// SetDetectedThinking replaces runtime-only reasoning metadata discovered from
+// provider catalogs. The map and option slices are copied so callers cannot
+// mutate agent state concurrently.
+func (a *Agent) SetDetectedThinking(thinking map[string]config.DetectedThinking) {
+	copied := make(map[string]config.DetectedThinking, len(thinking))
+	for name, entry := range thinking {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		entry.Options = append([]string(nil), entry.Options...)
+		copied[name] = entry
+	}
+	a.mu.Lock()
+	a.cfg.AppConfig.DetectedThinking = copied
+	a.mu.Unlock()
+}
+
 // EffectiveMaxContextTokens returns the context window limit for the active
 // (or supplied) model using per-model configuration with fallback.
 func (a *Agent) EffectiveMaxContextTokens(model string) int {
@@ -528,8 +546,8 @@ func (a *Agent) Complete(ctx context.Context, systemPrompt, userPrompt string) (
 	prov := a.cfg.Provider
 	model := a.cfg.ActiveModel
 	thinkLvl := a.cfg.ThinkingLevel
-	maxTok := a.cfg.AppConfig.EffectiveMaxOutputTokens(model, a.cfg.MaxTokens)
-	prof := a.cfg.AppConfig.Models[model]
+	appCfg := a.cfg.AppConfig
+	maxTok := appCfg.EffectiveMaxOutputTokens(model, a.cfg.MaxTokens)
 	if a.cfg.Router != nil {
 		var resolved provider.ModelRef
 		var err error
@@ -540,6 +558,8 @@ func (a *Agent) Complete(ctx context.Context, systemPrompt, userPrompt string) (
 		}
 		model = resolved.Model
 	}
+	prof := appCfg.ModelThinkingProfile(model)
+	maxTok = appCfg.EffectiveMaxOutputTokens(model, a.cfg.MaxTokens)
 	a.mu.Unlock()
 
 	if prov == nil {
@@ -1048,7 +1068,7 @@ func (a *Agent) Run(ctx context.Context, userPrompt string, onEvent func(Event))
 		}
 		var prof config.ThinkingProfile
 		if model != "" {
-			prof = appCfg.Models[model]
+			prof = appCfg.ModelThinkingProfile(model)
 		}
 
 		// Prune old tool outputs before checking pressure so compaction decisions

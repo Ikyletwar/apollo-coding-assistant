@@ -181,3 +181,75 @@ func TestEffectiveContextWindowAutoDetectionAndPrecedence(t *testing.T) {
 		t.Fatalf("per-model config context window = %d, want 16000", got)
 	}
 }
+
+func TestModelThinkingProfileAliasAndDetectedMetadata(t *testing.T) {
+	cfg := Default()
+	cfg.Models["deepseek/deepseek-v4.1-flash-1214"] = ThinkingProfile{
+		ThinkingLevels:  []string{"none", "low", "medium", "high"},
+		ReasoningEffort: "medium",
+	}
+	profile := cfg.ModelThinkingProfile("deepseek-v4-1-flash-1214")
+	if got := strings.Join(profile.ThinkingLevels, ","); got != "none,low,medium,high" {
+		t.Fatalf("configured alias profile levels = %q", got)
+	}
+	if profile.ReasoningEffort != "medium" {
+		t.Fatalf("configured alias reasoning effort = %q", profile.ReasoningEffort)
+	}
+
+	cfg = Default()
+	cfg.DetectedThinking = map[string]DetectedThinking{
+		"deepseek-v4-1-flash-1214": {
+			Reasoning: true,
+			Options:   []string{"none", "low", "high", "max"},
+		},
+	}
+	profile = cfg.ModelThinkingProfile("deepseek/deepseek-v4.1-flash-1214")
+	if got := strings.Join(profile.ThinkingLevels, ","); got != "none,low,high,max" {
+		t.Fatalf("detected metadata profile levels = %q", got)
+	}
+
+	// Explicit per-model overrides remain authoritative over catalog metadata.
+	cfg.Models["deepseek/deepseek-v4.1-flash-1214"] = ThinkingProfile{ThinkingLevels: []string{"low"}}
+	profile = cfg.ModelThinkingProfile("deepseek-v4-1-flash-1214")
+	if got := strings.Join(profile.ThinkingLevels, ","); got != "low" {
+		t.Fatalf("explicit override should win, got %q", got)
+	}
+
+	// Provider metadata explicitly declaring no reasoning disables family fallback.
+	cfg = Default()
+	cfg.DetectedThinking = map[string]DetectedThinking{
+		"deepseek-v4-1-flash-1214": {Reasoning: false},
+	}
+	profile = cfg.ModelThinkingProfile("deepseek-v4-1-flash-1214")
+	if got := strings.Join(profile.ThinkingLevels, ","); got != "none" {
+		t.Fatalf("explicit unsupported metadata should yield none, got %q", got)
+	}
+
+	// Metadata that affirms reasoning without listing options exposes a safe default.
+	cfg.DetectedThinking = map[string]DetectedThinking{
+		"vendor/custom-reasoner": {Reasoning: true},
+	}
+	profile = cfg.ModelThinkingProfile("custom-reasoner")
+	if len(profile.ThinkingLevels) != 4 || profile.ThinkingLevels[1] != "low" {
+		t.Fatalf("generic detected reasoning levels = %v", profile.ThinkingLevels)
+	}
+}
+
+func TestEffectiveLimitsResolveAliasKeys(t *testing.T) {
+	cfg := Default()
+	cfg.Models["deepseek/deepseek-v4.1-flash-1214"] = ThinkingProfile{
+		ContextWindow:   777000,
+		MaxOutputTokens: 12345,
+	}
+	if got := cfg.EffectiveContextWindow("deepseek-v4-1-flash-1214", 0); got != 777000 {
+		t.Fatalf("alias context window = %d", got)
+	}
+	if got := cfg.EffectiveMaxOutputTokens("deepseek-v4-1-flash-1214", 0); got != 12345 {
+		t.Fatalf("alias max output = %d", got)
+	}
+	cfg.DetectedContextWindows = map[string]int{"deepseek/deepseek-v4.1-flash-1214": 888000}
+	cfg.Models = map[string]ThinkingProfile{}
+	if got := cfg.EffectiveContextWindow("deepseek-v4-1-flash-1214", 0); got != 888000 {
+		t.Fatalf("detected alias context window = %d", got)
+	}
+}

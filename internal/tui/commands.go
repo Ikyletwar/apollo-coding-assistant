@@ -307,10 +307,10 @@ var thinkingCanonicalOrder = []provider.ThinkingLevel{
 }
 
 func (m *Model) modelThinkingProfile() config.ThinkingProfile {
-	if m == nil || m.opts.Config.Models == nil {
+	if m == nil {
 		return config.ThinkingProfile{}
 	}
-	return m.opts.Config.Models[m.activeModel]
+	return m.opts.Config.ModelThinkingProfile(m.activeModel)
 }
 
 // availableThinkingLevels returns the thinking levels auto-detected for the
@@ -895,7 +895,7 @@ func initOutcome(
 			prov:     prov,
 			model:    model,
 			thinking: thinking,
-			profile:  cfg.Models[model],
+			profile:  cfg.ModelThinkingProfile(model),
 		}
 	}
 	generated, err := prompt.GenerateInit(ctx, root, completer, true)

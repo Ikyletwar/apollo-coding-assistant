@@ -39,6 +39,7 @@ func DetectThinkingCapabilities(model string, profile config.ThinkingProfile) []
 		strings.Contains(m, "claude-opus-5"),
 		strings.Contains(m, "claude-sonnet-5"),
 		strings.Contains(m, "claude-haiku-5"),
+		strings.Contains(m, "claude-fable"),
 		strings.Contains(m, "claude-5"):
 		return []ThinkingLevel{ThinkingNone, ThinkingLow, ThinkingMedium, ThinkingHigh, ThinkingMax}
 	case strings.HasPrefix(m, "o1"),
@@ -50,6 +51,22 @@ func DetectThinkingCapabilities(model string, profile config.ThinkingProfile) []
 		strings.Contains(m, "gpt-5"),
 		strings.Contains(m, "gpt-6"):
 		return []ThinkingLevel{ThinkingNone, ThinkingLow, ThinkingMedium, ThinkingHigh, ThinkingXHigh}
+	case strings.Contains(m, "deepseek-v4"):
+		return []ThinkingLevel{ThinkingNone, ThinkingLow, ThinkingHigh, ThinkingMax}
+	case strings.Contains(m, "glm-5"),
+		strings.Contains(m, "glm-4.5"),
+		strings.Contains(m, "glm-4-5"),
+		strings.Contains(m, "glm-4.6"),
+		strings.Contains(m, "glm-4-6"),
+		strings.Contains(m, "glm-4.7"),
+		strings.Contains(m, "glm-4-7"):
+		return []ThinkingLevel{ThinkingNone, ThinkingLow, ThinkingHigh, ThinkingMax}
+	case strings.Contains(m, "kimi-k3"),
+		strings.Contains(m, "minimax-m2"),
+		strings.Contains(m, "minimax-m3"),
+		strings.Contains(m, "gemini-2.5"),
+		strings.Contains(m, "gemini-3"):
+		return []ThinkingLevel{ThinkingNone, ThinkingLow, ThinkingMedium, ThinkingHigh}
 	case strings.Contains(m, "deepseek-r1"),
 		strings.Contains(m, "deepseek-reasoner"),
 		strings.Contains(m, "qwq"),
@@ -145,8 +162,10 @@ func mapLevelToEffort(level ThinkingLevel) string {
 		return "medium"
 	case ThinkingHigh:
 		return "high"
-	case ThinkingXHigh, ThinkingMax:
+	case ThinkingXHigh:
 		return "xhigh"
+	case ThinkingMax:
+		return "max"
 	default:
 		return ""
 	}

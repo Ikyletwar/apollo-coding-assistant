@@ -20,6 +20,7 @@ type ModelOption struct {
 	Model         string
 	Label         string
 	ContextWindow int
+	Thinking      *config.DetectedThinking
 }
 
 // SlashCommandMeta describes a slash command shown in / autocomplete.

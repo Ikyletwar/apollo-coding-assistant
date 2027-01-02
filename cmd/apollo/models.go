@@ -120,12 +120,114 @@ func normalizeFetchedModels(models []fetchedProviderModel) []fetchedProviderMode
 			continue
 		}
 		seen[id] = true
-		out = append(out, fetchedProviderModel{
-			ID:            id,
-			ContextWindow: model.ContextWindow,
-		})
+		normalized := fetchedProviderModel{
+			ID:               id,
+			ContextWindow:    model.ContextWindow,
+			ReasoningOptions: normalizeReasoningOptions(model.ReasoningOptions),
+		}
+		if model.Reasoning != nil {
+			v := *model.Reasoning
+			normalized.Reasoning = &v
+		}
+		if model.ReasoningToggle != nil {
+			v := *model.ReasoningToggle
+			normalized.ReasoningToggle = &v
+		}
+		if len(normalized.ReasoningOptions) > 0 && normalized.Reasoning == nil {
+			v := true
+			normalized.Reasoning = &v
+		}
+		out = append(out, normalized)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+// normalizeReasoningOptions canonicalizes provider-reported reasoning effort
+// labels and drops unsupported values while preserving provider order.
+func normalizeReasoningOptions(options []string) []string {
+	if len(options) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(options))
+	out := make([]string, 0, len(options))
+	for _, raw := range options {
+		var level string
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "none", "off", "0":
+			level = "none"
+		case "low":
+			level = "low"
+		case "medium", "med":
+			level = "medium"
+		case "high":
+			level = "high"
+		case "xhigh", "extra_high", "extra-high", "extra high":
+			level = "xhigh"
+		case "max", "maximum":
+			level = "max"
+		default:
+			continue
+		}
+		if !seen[level] {
+			seen[level] = true
+			out = append(out, level)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func detectedThinkingFromFetched(model fetchedProviderModel) (config.DetectedThinking, bool) {
+	if model.Reasoning == nil && model.ReasoningToggle == nil && len(model.ReasoningOptions) == 0 {
+		return config.DetectedThinking{}, false
+	}
+	entry := config.DetectedThinking{Options: normalizeReasoningOptions(model.ReasoningOptions)}
+	if model.Reasoning != nil {
+		entry.Reasoning = *model.Reasoning
+	}
+	if model.ReasoningToggle != nil {
+		entry.Toggle = *model.ReasoningToggle
+	}
+	if len(entry.Options) > 0 {
+		entry.Reasoning = true
+	}
+	return entry, true
+}
+
+func flattenCatalogThinking(catalogs map[string][]fetchedProviderModel) map[string]config.DetectedThinking {
+	var metadata map[string]config.DetectedThinking
+	for _, models := range catalogs {
+		for _, model := range models {
+			id := strings.TrimSpace(model.ID)
+			if id == "" {
+				continue
+			}
+			entry, ok := detectedThinkingFromFetched(model)
+			if !ok {
+				continue
+			}
+			if metadata == nil {
+				metadata = make(map[string]config.DetectedThinking)
+			}
+			entry.Options = append([]string(nil), entry.Options...)
+			metadata[id] = entry
+		}
+	}
+	return metadata
+}
+
+func copyDetectedThinking(source map[string]config.DetectedThinking) map[string]config.DetectedThinking {
+	if len(source) == 0 {
+		return nil
+	}
+	out := make(map[string]config.DetectedThinking, len(source))
+	for name, entry := range source {
+		entry.Options = append([]string(nil), entry.Options...)
+		out[name] = entry
+	}
 	return out
 }
 
@@ -213,14 +315,19 @@ func buildModelOptionsFromCatalogs(cfg config.Config, activeProvider, activeMode
 			models = append(models, m)
 		}
 		contextByModel := make(map[string]int)
+		thinkingByModel := make(map[string]config.DetectedThinking)
 		catalog := catalogs[prov]
 		if len(catalog) > 0 {
 			// A live/cached provider catalog is authoritative: models that the
 			// provider no longer returns disappear from the picker.
 			for _, entry := range catalog {
-				addModel(entry.ID)
+				id := strings.TrimSpace(entry.ID)
+				addModel(id)
 				if entry.ContextWindow > 0 {
-					contextByModel[strings.TrimSpace(entry.ID)] = entry.ContextWindow
+					contextByModel[id] = entry.ContextWindow
+				}
+				if detected, ok := detectedThinkingFromFetched(entry); ok {
+					thinkingByModel[id] = detected
 				}
 			}
 		} else {
@@ -244,11 +351,18 @@ func buildModelOptionsFromCatalogs(cfg config.Config, activeProvider, activeMode
 			if ctx <= 0 {
 				ctx = cfg.EffectiveContextWindow(model, 0)
 			}
+			var thinking *config.DetectedThinking
+			if detected, ok := thinkingByModel[model]; ok {
+				copied := detected
+				copied.Options = append([]string(nil), detected.Options...)
+				thinking = &copied
+			}
 			options = append(options, tui.ModelOption{
 				Provider:      prov,
 				Model:         model,
 				Label:         model,
 				ContextWindow: ctx,
+				Thinking:      thinking,
 			})
 		}
 	}
