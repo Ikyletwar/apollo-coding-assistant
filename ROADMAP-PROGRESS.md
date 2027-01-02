@@ -35,7 +35,7 @@ Source audit: `/home/nihongo/.opencode/plan/apollo-production-audit-roadmap.md`
 |---|---|---|---|
 | P0 — Production safety/correctness blockers | DONE | 6/6 | Selesai di `4983438`; lanjut hardening `/connect` + live catalog |
 | P1 — Production hardening | DONE | 8/8 | Selesai di `f7282cc`/`43eda86`; lanjut P2 |
-| P2 — Quality, efficiency, operational robustness | ACTIVE | 2/5 | APO-P2-02 selesai di `131883e`; lanjut APO-P2-03 |
+| P2 — Quality, efficiency, operational robustness | ACTIVE | 4/5 | APO-P2-04 selesai di `6d6461d`; lanjut APO-P2-05 |
 | P3 — Polish and documentation | LOCKED | 0/2 | Jangan mulai sebelum P2 selesai |
 
 ## Completed Phase: P1 — Production hardening
@@ -81,10 +81,10 @@ Source audit: `/home/nihongo/.opencode/plan/apollo-production-audit-roadmap.md`
 - [x] **APO-P2-02 — Canonical parallel conflict keys + deterministic ordering** — 2027-01-02; `131883e`; scheduler resolves file paths through Boundary, shares shell policy, preserves submission order for canonical aliases while keeping independent paths parallel.
   - Resolve path via Boundary sebelum conflict key; kirim key kanonik ke scheduler; policy shell bersama; urutan deterministik untuk resource sama.
   - Accept: relative/absolute/symlink alias diserialisasi sesuai urutan submit; path independen tetap paralel. Test scheduler barrier + alias + race.
-- [ ] **APO-P2-03 — Undo atomicity, locking, scope reporting**
+- [x] **APO-P2-03 — Undo atomicity, locking, scope reporting** — 2027-01-02; `527fca6`; shared canonical file locks, backup-before-restore with rollback/exact partial reporting, snapshots retained until success, and explicit bash/outside-project scope notices in `/undo`/docs.
   - Lock file/koordinasi active run; backup-before-restore + rollback saat gagal atau laporan partial eksak; simpan snapshot sampai sukses; jelaskan batasan bash/luar project di `/undo`/docs.
   - Accept: restore multi-file gagal rollback/partial eksak; `/undo` tidak race edit aktif; pesan scope bash jelas. Test fault injection file kedua, concurrent undo/write, mode/deletion/new-file.
-- [ ] **APO-P2-04 — Prompt/compaction efficiency cleanup**
+- [x] **APO-P2-04 — Prompt/compaction efficiency cleanup** — 2027-01-02; `6d6461d`; pins deduplicated and kept only in dynamic suffix, prompt cap enforced, skill descriptions/resources capped (including `load_skill`), benchmark fixtures and `BENCHMARKS.md` added with measured prompt/compaction/MCP schema baselines.
   - Pins hanya sekali (dynamic suffix atau summary, bukan keduanya); terapkan prompt cap; cap deskripsi/resource per-skill; benchmark fixture prompt/compaction; ukur output schema MCP; optimasi setelah pengukuran.
   - Accept: pins muncul sekali; baseline prompt/tool bounded; benchmark terdokumentasi; constraint pinned tidak hilang. Test pins lintas compaction/resume, prompt cap, benchmark.
 - [ ] **APO-P2-05 — Observability, diagnostics, operational safeguards**
@@ -102,7 +102,9 @@ Source audit: `/home/nihongo/.opencode/plan/apollo-production-audit-roadmap.md`
 
 ## Handoff for next session
 
-- Current active task: **APO-P2-03** (P2-02 selesai di `131883e`).
+- Current active task: **APO-P2-05** (P2-04 selesai di `6d6461d`).
+- 2027-01-02: APO-P2-04 selesai di `6d6461d`. Pins single-source/dedup, skill caps, prompt/compaction/MCP benchmarks + `BENCHMARKS.md`; test/race `agent`/`tools`/`prompt`/`mcp` lulus.
+- 2027-01-02: APO-P2-03 selesai di `527fca6`. Fault injection rollback/partial report, snapshot retention, concurrent undo/write lock, mode/deletion/recreate + race `tui` lulus.
 - 2027-01-02: APO-P2-02 selesai di `131883e`. Canonical alias ordering/independent concurrency + race `tools`/`agent`/`tui` lulus.
 - 2027-01-02: APO-P2-01 selesai di `e932f10`. Multi-turn read dedup/fresh/reset test + race `agent`/`tools` lulus.
 - 2027-01-02: P1-06/P1-08 selesai di `f7282cc`. Full `go test ./...`, `go vet ./...`, race `mcp/tools/agent/prompt`, build, `make install`, dan `git diff --check` lulus.
@@ -112,6 +114,8 @@ Source audit: `/home/nihongo/.opencode/plan/apollo-production-audit-roadmap.md`
 
 ## Session log (ringkas, terbaru di atas)
 
+- 2027-01-02 — APO-P2-04 selesai (`6d6461d`): pins hanya sekali di dynamic suffix, prompt/skill caps, benchmark prompt/compaction/MCP schema terdokumentasi di `BENCHMARKS.md`. Lanjut P2-05.
+- 2027-01-02 — APO-P2-03 selesai (`527fca6`): undo locks canonical paths, backup/rollback atomic + exact partial report, snapshots retained until success, scope bash/luar project diumumkan. Lanjut P2-04.
 - 2027-01-02 — APO-P2-02 selesai (`131883e`): canonical parallel conflict keys via Boundary + shared shell policy + deterministic alias order. Lanjut P2-03.
 - 2027-01-02 — APO-P2-01 selesai (`e932f10`): session-scoped read dedup cache di Agent dengan fork snapshot per call + reset lifecycle. Lanjut P2-02.
 - 2027-01-02 — P1 selesai 8/8. P1-06/P1-08 di `f7282cc`; status P1 DONE + Active Phase P2 di `43eda86`; full test/vet/race/build/make install/diff check lulus. Active Phase dipindah ke P2; P2/P3 belum dikerjakan.
