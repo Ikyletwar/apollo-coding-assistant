@@ -7,9 +7,76 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/apollo-cli/apollo/internal/config"
 )
+
+// ModelRef identifies provider and model independently. Empty Provider means
+// active provider; this keeps old unqualified model configuration compatible.
+type ModelRef struct {
+	Provider string
+	Model    string
+}
+
+// Router resolves model calls at call time. State swaps under one lock, so a
+// failed provider build can never expose a half-switched adapter.
+type Router struct {
+	mu        sync.RWMutex
+	active    ModelRef
+	providers map[string]Provider
+}
+
+func NewRouter(active ModelRef, providers map[string]Provider) *Router {
+	p := make(map[string]Provider, len(providers))
+	for name, prov := range providers {
+		p[name] = prov
+	}
+	return &Router{active: active, providers: p}
+}
+
+func (r *Router) Set(ref ModelRef, prov Provider) error {
+	if prov == nil {
+		return fmt.Errorf("provider is not configured")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	name := strings.TrimSpace(ref.Provider)
+	if name == "" {
+		name = strings.TrimSpace(r.active.Provider)
+	}
+	r.providers[name] = prov
+	r.active = ModelRef{Provider: name, Model: strings.TrimSpace(ref.Model)}
+	return nil
+}
+
+func (r *Router) Resolve(ref ModelRef) (Provider, ModelRef, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if ref.Provider == "" {
+		parts := strings.SplitN(ref.Model, "/", 2)
+		if len(parts) == 2 && r.providers[parts[0]] != nil {
+			ref = ModelRef{Provider: parts[0], Model: parts[1]}
+		}
+	}
+	resolved := r.active
+	if strings.TrimSpace(ref.Provider) != "" {
+		resolved.Provider = strings.TrimSpace(ref.Provider)
+	}
+	if strings.TrimSpace(ref.Model) != "" {
+		resolved.Model = strings.TrimSpace(ref.Model)
+	}
+	prov := r.providers[resolved.Provider]
+	if prov == nil {
+		return nil, resolved, fmt.Errorf("provider %q is not configured", resolved.Provider)
+	}
+	if resolved.Model == "" {
+		return nil, resolved, fmt.Errorf("model is not configured")
+	}
+	return prov, resolved, nil
+}
+
+func (r *Router) Active() ModelRef { r.mu.RLock(); defer r.mu.RUnlock(); return r.active }
 
 // Vendor identifies the wire protocol family of a provider.
 type Vendor string

@@ -1383,13 +1383,20 @@ func (m *Model) selectModel(providerName, model string) error {
 	if model == "" {
 		return nil
 	}
-	if providerName != "" && providerName != m.activeProvider {
-		p, err := provider.BuildFromConfig(m.opts.Config, providerName, nil)
+	if providerName == "" {
+		providerName = m.activeProvider
+	}
+	var p provider.Provider
+	if providerName != m.activeProvider {
+		var err error
+		p, err = provider.BuildFromConfig(m.opts.Config, providerName, nil)
 		if err != nil {
 			return err
 		}
-		if m.opts.Agent != nil {
-			m.opts.Agent.SetProvider(p)
+	}
+	if m.opts.Agent != nil {
+		if err := m.opts.Agent.SelectModel(provider.ModelRef{Provider: providerName, Model: model}, p); err != nil {
+			return err
 		}
 	}
 	m.activeModel = model
@@ -1397,7 +1404,6 @@ func (m *Model) selectModel(providerName, model string) error {
 		m.activeProvider = providerName
 	}
 	if m.opts.Agent != nil {
-		m.opts.Agent.SetModel(model)
 		m.maxContext = m.opts.Agent.EffectiveMaxContextTokens(model)
 	} else {
 		m.maxContext = m.opts.Config.EffectiveContextWindow(model, m.maxContext)

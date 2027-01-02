@@ -483,6 +483,32 @@ func TestProviderBackedCompactionAndSubagentAdapters(t *testing.T) {
 	}
 }
 
+func TestAuxiliaryAdaptersFollowRouterSwitch(t *testing.T) {
+	a, b := &fakeTurnProvider{text: "a"}, &fakeTurnProvider{text: "b"}
+	router := provider.NewRouter(provider.ModelRef{Provider: "a", Model: "main-a"}, map[string]provider.Provider{"a": a, "b": b})
+	comp := providerCompactionCompleter{router: router}
+	runner := &providerSubagentRunner{router: router}
+	ctx := context.Background()
+	if _, err := comp.CompleteCompaction(ctx, "small", "sys", "history"); err != nil {
+		t.Fatal(err)
+	}
+	if err := router.Set(provider.ModelRef{Provider: "b", Model: "main-b"}, b); err != nil {
+		t.Fatal(err)
+	}
+	if text, err := comp.CompleteCompaction(ctx, "small", "sys", "history"); err != nil || text != "b" {
+		t.Fatalf("compaction = %q, %v", text, err)
+	}
+	if resp, err := runner.RunTurn(ctx, tools.SubagentTurnRequest{Model: "worker"}); err != nil || resp.Text != "b" {
+		t.Fatalf("subagent = %+v, %v", resp, err)
+	}
+	if resp, err := runner.RunTurn(ctx, tools.SubagentTurnRequest{Provider: "a", Model: "worker"}); err != nil || resp.Text != "a" {
+		t.Fatalf("explicit provider = %+v, %v", resp, err)
+	}
+	if len(a.requests) != 2 || len(b.requests) != 2 || b.requests[0].Model != "small" || b.requests[1].Model != "worker" {
+		t.Fatalf("requests a=%+v b=%+v", a.requests, b.requests)
+	}
+}
+
 func TestHeadlessJSONOutputAndPermissionModes(t *testing.T) {
 	srv := newMockProviderServer(t, "JSON reply")
 	configHome := setupTestConfig(t, srv.server.URL)

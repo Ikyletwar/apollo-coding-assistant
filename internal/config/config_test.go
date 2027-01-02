@@ -1,11 +1,22 @@
 package config
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestModelOverrideMapCompatibility(t *testing.T) {
+	var cfg Config
+	if err := json.Unmarshal([]byte(`{"compact_model":{"provider":"anthropic","model":"small"},"subagent_model":{"model":"worker"}}`), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.CompactModel != "anthropic/small" || cfg.SubagentModel != "worker" {
+		t.Fatalf("models = %q, %q", cfg.CompactModel, cfg.SubagentModel)
+	}
+}
 
 func TestLoadCreatesSecureDefault(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())

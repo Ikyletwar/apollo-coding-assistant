@@ -38,6 +38,7 @@ func parseSubagentMode(raw string) (SubagentMode, error) {
 
 // SubagentTurnRequest represents one model inference step inside a sub-agent.
 type SubagentTurnRequest struct {
+	Provider     string
 	Model        string
 	SystemPrompt string
 	Messages     []provider.Message
@@ -46,6 +47,7 @@ type SubagentTurnRequest struct {
 
 // SubagentTurnResponse contains the model's output for a single sub-agent step.
 type SubagentTurnResponse struct {
+	Usage     provider.Usage
 	Text      string
 	ToolCalls []provider.ToolCall
 }

@@ -226,7 +226,17 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdinTTY bool, std
 	}
 	mcpClient := mcp.NewClient(mcpServers, nil)
 	defer mcpClient.Close()
-	runner := &providerSubagentRunner{prov: prov, defaultModel: model}
+	providers := map[string]provider.Provider{providerName: prov}
+	for name := range cfg.Providers {
+		if name == providerName {
+			continue
+		}
+		if p, buildErr := provider.BuildFromConfig(cfg, name, nil); buildErr == nil {
+			providers[name] = p
+		}
+	}
+	router := provider.NewRouter(provider.ModelRef{Provider: providerName, Model: model}, providers)
+	runner := &providerSubagentRunner{prov: prov, defaultModel: model, router: router}
 	registry, err := tools.NewDefaultPhase6WithMCPRegistry(
 		boundary,
 		locks,
@@ -274,6 +284,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdinTTY bool, std
 		CompactModel:     cfg.CompactModel,
 		DefaultModel:     model,
 		Completer: providerCompactionCompleter{
+			router:       router,
 			prov:         prov,
 			defaultModel: model,
 		},
@@ -281,6 +292,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdinTTY bool, std
 	queue := agent.NewPromptQueue()
 
 	ag := agent.New(agent.Config{
+		Router:           router,
 		Provider:         prov,
 		Registry:         registry,
 		Boundary:         boundary,
@@ -891,11 +903,19 @@ func cliApprovalFunc(stderr io.Writer) tools.ApprovalFunc {
 // providerCompactionCompleter uses the active provider one-shot streaming call
 // to generate the structured 5-section compaction summary.
 type providerCompactionCompleter struct {
+	router       *provider.Router
 	prov         provider.Provider
 	defaultModel string
 }
 
 func (c providerCompactionCompleter) CompleteCompaction(ctx context.Context, model, systemPrompt, transcript string) (string, error) {
+	if c.router != nil {
+		prov, ref, err := c.router.Resolve(provider.ModelRef{Model: model})
+		if err != nil {
+			return "", err
+		}
+		return collectCompletion(ctx, prov, provider.ChatRequest{Model: ref.Model, SystemPrefix: systemPrompt, Messages: []provider.Message{{Role: provider.RoleUser, Content: transcript}}, ThinkingLevel: provider.ThinkingNone})
+	}
 	if strings.TrimSpace(model) == "" {
 		model = c.defaultModel
 	}
@@ -910,19 +930,28 @@ func (c providerCompactionCompleter) CompleteCompaction(ctx context.Context, mod
 // providerSubagentRunner executes one isolated sub-agent model turn using the
 // active provider and the requested subagent/default model.
 type providerSubagentRunner struct {
+	router       *provider.Router
 	prov         provider.Provider
 	defaultModel string
 }
 
 func (r *providerSubagentRunner) RunTurn(ctx context.Context, req tools.SubagentTurnRequest) (tools.SubagentTurnResponse, error) {
 	model := strings.TrimSpace(req.Model)
+	prov := r.prov
+	if r.router != nil {
+		p, ref, err := r.router.Resolve(provider.ModelRef{Provider: req.Provider, Model: model})
+		if err != nil {
+			return tools.SubagentTurnResponse{}, err
+		}
+		prov, model = p, ref.Model
+	}
 	if model == "" {
 		model = r.defaultModel
 	}
-	if r.prov == nil {
+	if prov == nil {
 		return tools.SubagentTurnResponse{}, fmt.Errorf("provider is not configured")
 	}
-	stream, err := r.prov.ChatStream(ctx, provider.ChatRequest{
+	stream, err := prov.ChatStream(ctx, provider.ChatRequest{
 		Model:         model,
 		SystemPrefix:  req.SystemPrompt,
 		Messages:      req.Messages,
@@ -934,11 +963,16 @@ func (r *providerSubagentRunner) RunTurn(ctx context.Context, req tools.Subagent
 	}
 	var text strings.Builder
 	var calls []provider.ToolCall
+	var usage provider.Usage
 	for ev := range stream {
 		if ctx != nil && ctx.Err() != nil {
 			return tools.SubagentTurnResponse{}, ctx.Err()
 		}
 		switch ev.Type {
+		case provider.EventUsage:
+			if ev.Usage != nil {
+				usage = *ev.Usage
+			}
 		case provider.EventTextDelta:
 			text.WriteString(ev.Delta)
 		case provider.EventToolCall:
@@ -955,6 +989,7 @@ func (r *providerSubagentRunner) RunTurn(ctx context.Context, req tools.Subagent
 		return tools.SubagentTurnResponse{}, ctx.Err()
 	}
 	return tools.SubagentTurnResponse{
+		Usage:     usage,
 		Text:      text.String(),
 		ToolCalls: calls,
 	}, nil

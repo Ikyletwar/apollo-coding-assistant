@@ -16,6 +16,7 @@ import (
 
 type Config struct {
 	Provider         provider.Provider
+	Router           *provider.Router
 	Registry         *tools.Registry
 	Boundary         *tools.Boundary
 	Locks            *tools.FileLockMap
@@ -164,6 +165,9 @@ func (a *Agent) SetModel(model string) {
 	model = strings.TrimSpace(model)
 	a.mu.Lock()
 	a.cfg.ActiveModel = model
+	if a.cfg.Router != nil {
+		_ = a.cfg.Router.Set(provider.ModelRef{Provider: a.cfg.Router.Active().Provider, Model: model}, a.cfg.Provider)
+	}
 	reg := a.cfg.Registry
 	cfg := a.cfg.AppConfig
 	a.mu.Unlock()
@@ -226,6 +230,40 @@ func (a *Agent) SetProvider(p provider.Provider) {
 	a.mu.Lock()
 	a.cfg.Provider = p
 	a.mu.Unlock()
+}
+
+// SelectModel atomically publishes an already-built adapter and model.
+func (a *Agent) SelectModel(ref provider.ModelRef, p provider.Provider) error {
+	a.mu.Lock()
+	if p == nil {
+		if a.cfg.Router == nil {
+			a.cfg.ActiveModel = ref.Model
+			reg, subagentModel := a.cfg.Registry, a.cfg.AppConfig.SubagentModel
+			a.mu.Unlock()
+			if reg != nil {
+				reg.SetSubagentModels(ref.Model, subagentModel)
+			}
+			return nil
+		}
+		p = a.cfg.Provider
+	}
+	if p == nil {
+		a.mu.Unlock()
+		return fmt.Errorf("provider is not configured")
+	}
+	if a.cfg.Router != nil {
+		if err := a.cfg.Router.Set(ref, p); err != nil {
+			a.mu.Unlock()
+			return err
+		}
+	}
+	a.cfg.Provider, a.cfg.ActiveModel = p, ref.Model
+	reg, subagentModel := a.cfg.Registry, a.cfg.AppConfig.SubagentModel
+	a.mu.Unlock()
+	if reg != nil {
+		reg.SetSubagentModels(ref.Model, subagentModel)
+	}
+	return nil
 }
 
 // SetSecretValues updates exact environment values filtered from non-admin
@@ -351,6 +389,16 @@ func (a *Agent) Complete(ctx context.Context, systemPrompt, userPrompt string) (
 	thinkLvl := a.cfg.ThinkingLevel
 	maxTok := a.cfg.AppConfig.EffectiveMaxOutputTokens(model, a.cfg.MaxTokens)
 	prof := a.cfg.AppConfig.Models[model]
+	if a.cfg.Router != nil {
+		var resolved provider.ModelRef
+		var err error
+		prov, resolved, err = a.cfg.Router.Resolve(provider.ModelRef{})
+		if err != nil {
+			a.mu.Unlock()
+			return "", err
+		}
+		model = resolved.Model
+	}
 	a.mu.Unlock()
 
 	if prov == nil {
@@ -764,7 +812,17 @@ func (a *Agent) Run(ctx context.Context, userPrompt string, onEvent func(Event))
 		currentMsgs := append([]provider.Message(nil), a.messages...)
 		usageTotals := a.tokenCounter
 		appCfg := a.cfg.AppConfig
+		router := a.cfg.Router
 		a.mu.Unlock()
+		if router != nil {
+			var ref provider.ModelRef
+			var err error
+			prov, ref, err = router.Resolve(provider.ModelRef{})
+			if err != nil {
+				return finalText.String(), err
+			}
+			model = ref.Model
+		}
 
 		if tokenBudget > 0 {
 			usedTotal := usageTotals.TotalInput + usageTotals.TotalOutput + usageTotals.TotalReasoning + usageTotals.TotalCacheRead + usageTotals.TotalCacheWrite

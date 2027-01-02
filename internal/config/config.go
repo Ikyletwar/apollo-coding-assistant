@@ -38,6 +38,54 @@ type Config struct {
 	VerifyRepairAttempts int      `json:"verify_repair_attempts,omitempty"`
 }
 
+// UnmarshalJSON accepts legacy model strings and explicit provider/model maps.
+func (c *Config) UnmarshalJSON(data []byte) error {
+	type plain Config
+	var raw struct {
+		*plain
+		Compact  json.RawMessage `json:"compact_model"`
+		Subagent json.RawMessage `json:"subagent_model"`
+	}
+	raw.plain = (*plain)(c)
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	for _, field := range []struct {
+		name   string
+		data   json.RawMessage
+		target *string
+	}{
+		{"compact_model", raw.Compact, &c.CompactModel},
+		{"subagent_model", raw.Subagent, &c.SubagentModel},
+	} {
+		if len(field.data) == 0 {
+			continue
+		}
+		var value string
+		if err := json.Unmarshal(field.data, &value); err == nil {
+			*field.target = value
+			continue
+		}
+		var ref struct {
+			Provider string `json:"provider"`
+			Model    string `json:"model"`
+		}
+		if err := json.Unmarshal(field.data, &ref); err != nil {
+			return fmt.Errorf("%s: %w", field.name, err)
+		}
+		ref.Provider, ref.Model = strings.TrimSpace(ref.Provider), strings.TrimSpace(ref.Model)
+		if ref.Model == "" {
+			return fmt.Errorf("%s: model is required", field.name)
+		}
+		value = ref.Model
+		if ref.Provider != "" {
+			value = ref.Provider + "/" + value
+		}
+		*field.target = value
+	}
+	return nil
+}
+
 // Provider describes a built-in or custom API endpoint. Type is the adapter
 // family (for example, "openai" or "anthropic").
 type Provider struct {
