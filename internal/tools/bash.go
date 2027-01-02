@@ -27,6 +27,26 @@ const (
 	maxBashRawBytes       = 2 * 1024 * 1024
 )
 
+// ShellExecutionPolicy is the single classification shared by bash execution
+// and the parallel scheduler's conflict keys. Shell text cannot be safely
+// classified as read-only, so every valid shell command is treated as
+// potentially mutating and as a global batch barrier.
+type ShellExecutionPolicy struct {
+	Mutated      bool
+	ConflictKeys []string
+}
+
+// EvaluateShellExecutionPolicy returns the safety/conflict classification for
+// a shell command. Keep this as the only source of truth so execution and
+// scheduling cannot disagree about shell side effects.
+func EvaluateShellExecutionPolicy(command string) ShellExecutionPolicy {
+	_ = command
+	return ShellExecutionPolicy{
+		Mutated:      true,
+		ConflictKeys: []string{"*"},
+	}
+}
+
 // BashTool executes shell commands inside a dedicated process group with
 // timeout bounds, head+tail output truncation, and explicit permission checks.
 //
@@ -208,13 +228,14 @@ func (t *BashTool) runBash(ctx context.Context, cmdStr, canonicalDir, relDir str
 	if formatted == "" {
 		formatted = "(no output)"
 	}
+	policy := EvaluateShellExecutionPolicy(cmdStr)
 	return ExecResult{
 		Output:  formatted,
 		Summary: "Ran " + summary,
 		// Shell commands are treated as potentially mutating because command
 		// semantics cannot be classified reliably from their text. This keeps
 		// post-run verification enabled by default.
-		Mutated: true,
+		Mutated: policy.Mutated,
 	}
 }
 

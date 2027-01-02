@@ -1199,7 +1199,7 @@ func (a *Agent) executeToolCallsParallel(
 	emit func(Event),
 	maxOutputTokens int,
 ) ([]provider.ToolResult, bool) {
-	outcomes := tools.ExecuteToolCallsParallel(ctx, calls, a.cfg.AppConfig.MaxParallelToolCalls, func(ctx context.Context, call provider.ToolCall) (tools.ExecResult, error) {
+	outcomes := tools.ExecuteToolCallsParallelWithBoundary(ctx, a.cfg.Boundary, calls, a.cfg.AppConfig.MaxParallelToolCalls, func(ctx context.Context, call provider.ToolCall) (tools.ExecResult, error) {
 		if a.cfg.Registry == nil {
 			return tools.ExecResult{IsError: true, Output: "tool registry is not configured"}, nil
 		}

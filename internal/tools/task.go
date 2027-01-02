@@ -61,6 +61,7 @@ type SubagentRunner interface {
 // TaskToolConfig configures the isolated single-level sub-agent tool.
 type TaskToolConfig struct {
 	Registry              *Registry
+	Boundary              *Boundary
 	Runner                SubagentRunner
 	DefaultModel          string
 	SubagentModel         string
@@ -74,6 +75,7 @@ type TaskToolConfig struct {
 // iterations) supporting parallel invocations and "explore" or "worker" modes.
 type TaskTool struct {
 	registry              *Registry
+	boundary              *Boundary
 	runner                SubagentRunner
 	defaultModel          string
 	subagentModel         string
@@ -92,6 +94,7 @@ func NewTaskTool(cfg TaskToolConfig) *TaskTool {
 	}
 	return &TaskTool{
 		registry:              cfg.Registry,
+		boundary:              cfg.Boundary,
 		runner:                cfg.Runner,
 		defaultModel:          strings.TrimSpace(cfg.DefaultModel),
 		subagentModel:         strings.TrimSpace(cfg.SubagentModel),
@@ -393,7 +396,10 @@ func (t *TaskTool) executeToolCallsParallel(
 	t.mu.RLock()
 	limit := t.maxParallelToolCalls
 	t.mu.RUnlock()
-	outcomes := ExecuteToolCallsParallel(ctx, calls, limit, func(ctx context.Context, call provider.ToolCall) (ExecResult, error) {
+	t.mu.RLock()
+	boundary := t.boundary
+	t.mu.RUnlock()
+	outcomes := ExecuteToolCallsParallelWithBoundary(ctx, boundary, calls, limit, func(ctx context.Context, call provider.ToolCall) (ExecResult, error) {
 		if call.Name == "task" {
 			return ExecResult{IsError: true, Output: "nested task calls are forbidden"}, nil
 		}

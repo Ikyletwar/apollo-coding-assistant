@@ -51,10 +51,18 @@ type ParallelCallOutcome struct {
 }
 
 // ToolCallConflictKeys returns resource keys that must not overlap with other
-// calls in the same batch. File tools use a per-path key so edits to the same
-// file preserve model call order while independent files remain parallel;
-// mutating shell commands act as a global barrier ("*").
+// calls in the same batch using raw path cleanup. Callers with a Boundary
+// should use ToolCallConflictKeysWithBoundary so relative, absolute, and symlink
+// aliases resolve to the same canonical key.
 func ToolCallConflictKeys(call provider.ToolCall) []string {
+	return ToolCallConflictKeysWithBoundary(nil, call)
+}
+
+// ToolCallConflictKeysWithBoundary returns canonical resource keys for a tool
+// call. File tool paths are resolved through Boundary (when available) so
+// aliases sort into a single serialized resource; shell calls use the shared
+// shell execution policy.
+func ToolCallConflictKeysWithBoundary(boundary *Boundary, call provider.ToolCall) []string {
 	name := strings.ToLower(strings.TrimSpace(call.Name))
 	switch name {
 	case "read_file", "write_file", "edit_file":
@@ -63,13 +71,24 @@ func ToolCallConflictKeys(call provider.ToolCall) []string {
 		}
 		if len(call.Arguments) > 0 && json.Unmarshal(call.Arguments, &args) == nil {
 			if p := strings.TrimSpace(args.Path); p != "" {
-				return []string{"file:" + filepath.Clean(p)}
+				canonical := filepath.Clean(p)
+				if boundary != nil {
+					if resolved, _, _, err := boundary.Resolve(p); err == nil {
+						canonical = resolved
+					}
+				}
+				return []string{"file:" + canonical}
 			}
 		}
 	case "bash":
-		// Shell semantics cannot be classified safely from command text, so any
-		// shell call acts as a global barrier in a tool batch.
-		return []string{"*"}
+		var args struct {
+			Command string `json:"command"`
+		}
+		command := ""
+		if len(call.Arguments) > 0 && json.Unmarshal(call.Arguments, &args) == nil {
+			command = strings.TrimSpace(args.Command)
+		}
+		return append([]string(nil), EvaluateShellExecutionPolicy(command).ConflictKeys...)
 	}
 	return nil
 }
@@ -107,6 +126,21 @@ func ExecuteToolCallsParallel(
 	execute ToolCallExecutor,
 	hooks ParallelHooks,
 ) []ParallelCallOutcome {
+	return ExecuteToolCallsParallelWithBoundary(ctx, nil, calls, maxParallel, execute, hooks)
+}
+
+// ExecuteToolCallsParallelWithBoundary resolves file tool paths through
+// boundary into canonical conflict keys before scheduling. Calls touching the
+// same canonical resource (relative/absolute/symlink aliases) execute in
+// submission order; independent resources remain concurrent.
+func ExecuteToolCallsParallelWithBoundary(
+	ctx context.Context,
+	boundary *Boundary,
+	calls []provider.ToolCall,
+	maxParallel int,
+	execute ToolCallExecutor,
+	hooks ParallelHooks,
+) []ParallelCallOutcome {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -132,9 +166,22 @@ func ExecuteToolCallsParallel(
 
 	keys := make([][]string, n)
 	for i, call := range calls {
-		keys[i] = ToolCallConflictKeys(call)
+		keys[i] = ToolCallConflictKeysWithBoundary(boundary, call)
 		outcomes[i] = ParallelCallOutcome{Index: i, Call: call}
 	}
+	return executeToolCallsParallelWithKeys(ctx, calls, keys, outcomes, maxParallel, execute, hooks)
+}
+
+func executeToolCallsParallelWithKeys(
+	ctx context.Context,
+	calls []provider.ToolCall,
+	keys [][]string,
+	outcomes []ParallelCallOutcome,
+	maxParallel int,
+	execute ToolCallExecutor,
+	hooks ParallelHooks,
+) []ParallelCallOutcome {
+	n := len(calls)
 	deps := make([][]int, n)
 	for i := 0; i < n; i++ {
 		for j := 0; j < i; j++ {

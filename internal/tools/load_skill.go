@@ -279,6 +279,7 @@ func NewDefaultPhase6Registry(
 	}
 	taskTool := NewTaskTool(TaskToolConfig{
 		Registry:      reg,
+		Boundary:      boundary,
 		Runner:        runner,
 		DefaultModel:  defaultModel,
 		SubagentModel: subagentModel,
