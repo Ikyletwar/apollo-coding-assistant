@@ -36,7 +36,7 @@ Source audit: `/home/nihongo/.opencode/plan/apollo-production-audit-roadmap.md`
 | P0 — Production safety/correctness blockers | DONE | 6/6 | Selesai di `4983438`; lanjut hardening `/connect` + live catalog |
 | P1 — Production hardening | DONE | 8/8 | Selesai di `f7282cc`/`43eda86`; lanjut P2 |
 | P2 — Quality, efficiency, operational robustness | DONE | 5/5 | APO-P2-05 selesai di `0a14855`; `/think` catalog metadata fix di `1d8ca0f` |
-| P3 — Polish and documentation | ACTIVE | 0/2 | Belum dikerjakan; mulai sesi berikutnya |
+| P3 — Polish and documentation | ACTIVE | 1/2 | APO-P3-01 selesai di `3b17c93`; lanjut APO-P3-02 |
 
 ## Completed Phase: P1 — Production hardening
 
@@ -93,16 +93,16 @@ Source audit: `/home/nihongo/.opencode/plan/apollo-production-audit-roadmap.md`
 
 ## Active Phase: P3 — Polish and documentation
 
-- [~] **APO-P3-01 — Documentation/claims reconciliation**
+- [x] **APO-P3-01 — Documentation/claims reconciliation** — 2027-01-02; `3b17c93`; README/ARCHITECTURE/BUILD_PROGRESS/Plan docs reconciled with actual MCP, shell policy, read-dedup, undo scope, verification, retry/timeout, and test commands; stale notes marked historical.
   - Update `ARCHITECTURE.md`, `BUILD_PROGRESS.md`, `README.md`, `Plan*.md` agar sesuai perilaku aktual: MCP, shell policy, read-dedup, undo scope, verification semantics, retry/timeout config, test commands; hapus/tandai catatan lama sebagai historis.
   - Accept: tidak ada klaim kontradiktif; docs cocok dengan kode/test.
-- [ ] **APO-P3-02 — Minor correctness/polish backlog**
+- [~] **APO-P3-02 — Minor correctness/polish backlog**
   - Truncation UTF-8-safe + notifications di MCP; pesan dedup range aktual di `read_file` saat limit < total; summary byte/rune safety di bash; permission dir config existing + file DB restricted; fuzz parser/truncator.
   - Accept: truncation non-ASCII valid UTF-8; tidak ada kejutan path/permission. Test fuzz/unit.
 
 ## Handoff for next session
 
-- Current active task: **APO-P3-01** (P2 selesai; P3 belum disentuh).
+- Current active task: **APO-P3-02** (P3-01 selesai di `3b17c93`).
 - 2027-01-02: APO-P2-05 selesai di `0a14855` + `/think` metadata/alias fix `1d8ca0f`. Structured diagnostics, redacted debug log, provider error classes, bounded MCP stderr, catalog reasoning metadata; full test/vet/race/build/`make install`/diff check lulus.
 - 2027-01-02: APO-P2-04 selesai di `6d6461d`. Pins single-source/dedup, skill caps, prompt/compaction/MCP benchmarks + `BENCHMARKS.md`; test/race `agent`/`tools`/`prompt`/`mcp` lulus.
 - 2027-01-02: APO-P2-03 selesai di `527fca6`. Fault injection rollback/partial report, snapshot retention, concurrent undo/write lock, mode/deletion/recreate + race `tui` lulus.
@@ -115,6 +115,7 @@ Source audit: `/home/nihongo/.opencode/plan/apollo-production-audit-roadmap.md`
 
 ## Session log (ringkas, terbaru di atas)
 
+- 2027-01-02 — APO-P3-01 selesai (`3b17c93`): docs (README/ARCHITECTURE/BUILD_PROGRESS/Plan/Plan_v1.1) direkonsiliasi dengan perilaku aktual; catatan lama ditandai historis. Lanjut APO-P3-02.
 - 2027-01-02 — APO-P2-05 selesai (`0a14855`) + `/think` fix (`1d8ca0f`): structured redacted diagnostics/error classes + catalog reasoning metadata & alias matching untuk KENARIID/TokenRouter/Serambi. P2 DONE 5/5; Active Phase dipindah ke P3 (belum dikerjakan).
 - 2027-01-02 — APO-P2-04 selesai (`6d6461d`): pins hanya sekali di dynamic suffix, prompt/skill caps, benchmark prompt/compaction/MCP schema terdokumentasi di `BENCHMARKS.md`. Lanjut P2-05.
 - 2027-01-02 — APO-P2-03 selesai (`527fca6`): undo locks canonical paths, backup/rollback atomic + exact partial report, snapshots retained until success, scope bash/luar project diumumkan. Lanjut P2-04.
