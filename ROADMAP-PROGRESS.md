@@ -34,7 +34,7 @@ Source audit: `/home/nihongo/.opencode/plan/apollo-production-audit-roadmap.md`
 | Fase | Status | Progress | Catatan |
 |---|---|---|---|
 | P0 — Production safety/correctness blockers | DONE | 6/6 | Selesai di `4983438`; lanjut hardening `/connect` + live catalog |
-| P1 — Production hardening | DONE | 8/8 | Selesai di `f7282cc`; lanjut P2 |
+| P1 — Production hardening | DONE | 8/8 | Selesai di `f7282cc`/`43eda86`; lanjut P2 |
 | P2 — Quality, efficiency, operational robustness | ACTIVE | 0/5 | Mulai dari APO-P2-01 |
 | P3 — Polish and documentation | LOCKED | 0/2 | Jangan mulai sebelum P2 selesai |
 
@@ -110,5 +110,5 @@ Source audit: `/home/nihongo/.opencode/plan/apollo-production-audit-roadmap.md`
 
 ## Session log (ringkas, terbaru di atas)
 
-- 2027-01-02 — P1 selesai 8/8. P1-06/P1-08 di `f7282cc`; full test/vet/race/build/make install/diff check lulus. Active Phase dipindah ke P2; P2/P3 belum dikerjakan.
+- 2027-01-02 — P1 selesai 8/8. P1-06/P1-08 di `f7282cc`; status P1 DONE + Active Phase P2 di `43eda86`; full test/vet/race/build/make install/diff check lulus. Active Phase dipindah ke P2; P2/P3 belum dikerjakan.
 - 2026-01-02 — P0 selesai (`4983438`) + `/connect` auto-detect/live catalog + `/model` grouped search (`0b76cc5`). Working tree clean. Next: mulai P1-01.
