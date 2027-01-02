@@ -75,9 +75,13 @@ func (t *MCPTool) Execute(ctx context.Context, sess *SessionContext, raw json.Ra
 		default:
 			needsApproval = true
 		}
+		approvalSource := ""
 		if needsApproval {
 			if sess == nil || sess.Approve == nil {
-				return ExecResult{IsError: true, Output: "MCP call denied: approval unavailable"}, nil
+				if sess != nil {
+					sess.SetApprovalSource("unavailable")
+				}
+				return ExecResult{IsError: true, Output: "MCP call denied: approval unavailable", ApprovalSource: "unavailable"}, nil
 			}
 			req := ApprovalRequest{
 				Mode:        mode,
@@ -88,15 +92,28 @@ func (t *MCPTool) Execute(ctx context.Context, sess *SessionContext, raw json.Ra
 				Destructive: trustLabel == "untrusted",
 			}
 			if err := requestApproval(ctx, sess, req); err != nil {
-				return ExecResult{IsError: true, Output: err.Error()}, nil
+				return ExecResult{IsError: true, Output: err.Error(), ApprovalSource: ResolveApprovalSource(sess, "user")}, nil
 			}
+			approvalSource = ResolveApprovalSource(sess, "user")
+		} else if mode == ModeAdmin {
+			approvalSource = "mode:admin"
+		} else if found && summary.Trusted {
+			approvalSource = "trusted"
+		} else if found && summary.ReadOnly {
+			approvalSource = "read_only"
+		} else {
+			approvalSource = DefaultApprovalSource(sess)
 		}
 		r, err := t.client.CallTool(ctx, a.Server, a.Tool, a.Arguments)
 		if err != nil {
-			return ExecResult{IsError: true, Output: redact.Text(err.Error(), secrets)}, nil
+			return ExecResult{IsError: true, Output: redact.Text(err.Error(), secrets), ApprovalSource: approvalSource}, nil
 		}
-		out := LimitToolOutput(redact.Text(r.Content, secrets), DefaultToolOutputTokenLimit)
-		return ExecResult{Output: out, IsError: r.IsError, Summary: "Called MCP tool " + a.Tool}, nil
+		out, truncated := LimitToolOutputWithStatus(redact.Text(r.Content, secrets), DefaultToolOutputTokenLimit)
+		reason := ""
+		if truncated {
+			reason = "mcp_output_limit"
+		}
+		return ExecResult{Output: out, IsError: r.IsError, Summary: "Called MCP tool " + a.Tool, ApprovalSource: approvalSource, TruncationReason: reason}, nil
 	default:
 		return ExecResult{IsError: true, Output: "action must be list_tools or call_tool"}, nil
 	}

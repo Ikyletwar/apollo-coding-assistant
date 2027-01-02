@@ -15,11 +15,18 @@ const DefaultToolOutputTokenLimit = 12000
 // estimation. It keeps the beginning and end of oversized output so both setup
 // context and final results remain visible, with an explicit omission marker.
 func LimitToolOutput(output string, maxTokens int) string {
+	limited, _ := LimitToolOutputWithStatus(output, maxTokens)
+	return limited
+}
+
+// LimitToolOutputWithStatus is LimitToolOutput with an explicit truncated flag
+// for structured diagnostics.
+func LimitToolOutputWithStatus(output string, maxTokens int) (string, bool) {
 	if maxTokens <= 0 {
 		maxTokens = DefaultToolOutputTokenLimit
 	}
 	if provider.EstimateTokens(output) <= maxTokens {
-		return output
+		return output, false
 	}
 	runes := []rune(output)
 	marker := "\n... [tool output truncated to fit context budget] ...\n"
@@ -34,7 +41,7 @@ func LimitToolOutput(output string, maxTokens int) string {
 		if limit > len(runes) {
 			limit = len(runes)
 		}
-		return string(runes[:limit])
+		return string(runes[:limit]), true
 	}
 	head := budget * 2 / 3
 	tail := budget - head
@@ -43,7 +50,7 @@ func LimitToolOutput(output string, maxTokens int) string {
 	if tail < 0 {
 		tail = 0
 	}
-	return string(runes[:head]) + marker + string(runes[len(runes)-tail:])
+	return string(runes[:head]) + marker + string(runes[len(runes)-tail:]), true
 }
 
 // FrameUntrustedToolOutput wraps tool, skill, file, or MCP content in explicit

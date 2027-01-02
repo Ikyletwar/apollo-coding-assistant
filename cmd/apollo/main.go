@@ -77,6 +77,7 @@ type cliOptions struct {
 	mode            string
 	jsonOutput      bool
 	showVersion     bool
+	debugLog        string
 }
 
 func parseFlags(args []string, stderr io.Writer) (cliOptions, error) {
@@ -93,6 +94,7 @@ func parseFlags(args []string, stderr io.Writer) (cliOptions, error) {
 	fs.StringVar(&opts.mode, "mode", "", "Override permission mode: plan, normal, yolo, or admin")
 	fs.BoolVar(&opts.jsonOutput, "json", false, "Print machine-readable JSON results in headless mode")
 	fs.BoolVar(&opts.showVersion, "version", false, "Print version and exit")
+	fs.StringVar(&opts.debugLog, "debug-log", "", "Append redacted structured JSON diagnostics to this file")
 
 	if err := fs.Parse(args); err != nil {
 		return opts, err
@@ -298,6 +300,20 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdinTTY bool, std
 	})
 	queue := agent.NewPromptQueue()
 
+	debugLogPath := strings.TrimSpace(opts.debugLog)
+	if debugLogPath == "" {
+		debugLogPath = strings.TrimSpace(os.Getenv("APOLLO_DEBUG_LOG"))
+	}
+	var debugLogFile *os.File
+	if debugLogPath != "" {
+		debugLogFile, err = os.OpenFile(debugLogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+		if err != nil {
+			fmt.Fprintf(stderr, "apollo: open debug log: %v\n", err)
+			return 1
+		}
+		defer debugLogFile.Close()
+	}
+
 	ag := agent.New(agent.Config{
 		Router:           router,
 		Provider:         prov,
@@ -315,6 +331,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdinTTY bool, std
 		SystemPrefix:     sysPrompt.CacheablePrefix,
 		SystemSuffix:     sysPrompt.DynamicSuffix,
 		ThinkingLevel:    provider.ThinkingNone,
+		DebugLog:         debugLogFile,
 	})
 
 	var pins []string
@@ -733,11 +750,20 @@ func loadSessionState(store *db.Store, sessionID string) ([]provider.Message, []
 }
 
 type headlessJSONDiagnostic struct {
-	Type    string `json:"type"`
-	Kind    string `json:"kind,omitempty"`
-	Summary string `json:"summary,omitempty"`
-	IsError bool   `json:"is_error,omitempty"`
-	Error   string `json:"error,omitempty"`
+	Type               string `json:"type"`
+	Kind               string `json:"kind,omitempty"`
+	Summary            string `json:"summary,omitempty"`
+	IsError            bool   `json:"is_error,omitempty"`
+	Error              string `json:"error,omitempty"`
+	RequestID          string `json:"request_id,omitempty"`
+	Generation         uint64 `json:"generation,omitempty"`
+	Attempt            int    `json:"attempt,omitempty"`
+	EstimatedTokens    int    `json:"estimated_tokens,omitempty"`
+	ActualTokens       int    `json:"actual_tokens,omitempty"`
+	TruncationReason   string `json:"truncation_reason,omitempty"`
+	ApprovalSource     string `json:"approval_source,omitempty"`
+	ProviderErrorClass string `json:"provider_error_class,omitempty"`
+	DurationMS         int64  `json:"duration_ms,omitempty"`
 }
 
 type headlessJSONResult struct {
@@ -765,10 +791,19 @@ func runHeadless(ctx context.Context, ag *agent.Agent, promptText string, stdout
 		}
 		if ev.Type == agent.EventDiagnostic || ev.Type == agent.EventVerify {
 			d := headlessJSONDiagnostic{
-				Type:    string(ev.Type),
-				Kind:    ev.Kind,
-				Summary: ev.Summary,
-				IsError: ev.IsError,
+				Type:               string(ev.Type),
+				Kind:               ev.Kind,
+				Summary:            ev.Summary,
+				IsError:            ev.IsError,
+				RequestID:          ev.RequestID,
+				Generation:         ev.Generation,
+				Attempt:            ev.Attempt,
+				EstimatedTokens:    ev.EstimatedTokens,
+				ActualTokens:       ev.ActualTokens,
+				TruncationReason:   ev.TruncationReason,
+				ApprovalSource:     ev.ApprovalSource,
+				ProviderErrorClass: ev.ProviderErrorClass,
+				DurationMS:         ev.Duration.Milliseconds(),
 			}
 			if ev.Err != nil {
 				d.Error = ev.Err.Error()

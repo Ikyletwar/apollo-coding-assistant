@@ -81,10 +81,12 @@ func (t *LoadSkillTool) Execute(ctx context.Context, _ *SessionContext, args jso
 			return ExecResult{IsError: true, Output: err.Error()}, nil
 		}
 		out := fmt.Sprintf("# Skill Resource: %s / %s\n\n%s", name, resource, strings.TrimSpace(content))
-		out = FrameUntrustedToolOutput("load_skill_resource", boundSkillToolOutput(out))
+		bounded, truncated := boundSkillToolOutputWithStatus(out)
+		out = FrameUntrustedToolOutput("load_skill_resource", bounded)
 		return ExecResult{
-			Output:  out,
-			Summary: fmt.Sprintf("Loaded skill resource %q from %q", resource, name),
+			Output:           out,
+			Summary:          fmt.Sprintf("Loaded skill resource %q from %q", resource, name),
+			TruncationReason: truncationReason(truncated, "skill_output_limit"),
 		}, nil
 	}
 
@@ -95,6 +97,7 @@ func (t *LoadSkillTool) Execute(ctx context.Context, _ *SessionContext, args jso
 
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "# Skill: %s (%s)\n\n%s", sk.Name, sk.Scope, strings.TrimSpace(sk.Body))
+	resourceListCapped := false
 	if len(sk.Resources) > 0 {
 		sb.WriteString("\n\n## Skill Resources (load with load_skill resource=...)\n")
 		limit := len(sk.Resources)
@@ -105,25 +108,41 @@ func (t *LoadSkillTool) Execute(ctx context.Context, _ *SessionContext, args jso
 			fmt.Fprintf(&sb, "- %s (%d bytes)\n", truncateSkillRunes(r.Path, maxLoadedSkillResourcePath), r.Size)
 		}
 		if len(sk.Resources) > limit {
+			resourceListCapped = true
 			fmt.Fprintf(&sb, "- ... (+%d more resources)\n", len(sk.Resources)-limit)
 		}
 	}
-	out := FrameUntrustedToolOutput("load_skill", boundSkillToolOutput(sb.String()))
+	bounded, truncated := boundSkillToolOutputWithStatus(sb.String())
+	out := FrameUntrustedToolOutput("load_skill", bounded)
+	reason := "skill_resource_list_limit"
+	if truncated {
+		reason = "skill_output_limit"
+	} else if !resourceListCapped {
+		reason = ""
+	}
 	return ExecResult{
-		Output:  out,
-		Summary: fmt.Sprintf("Loaded skill %q (%s)", sk.Name, sk.Scope),
+		Output:           out,
+		Summary:          fmt.Sprintf("Loaded skill %q (%s)", sk.Name, sk.Scope),
+		TruncationReason: reason,
 	}, nil
 }
 
-func boundSkillToolOutput(out string) string {
+func truncationReason(truncated bool, reason string) string {
+	if truncated {
+		return reason
+	}
+	return ""
+}
+
+func boundSkillToolOutputWithStatus(out string) (string, bool) {
 	if len(out) <= maxLoadedSkillOutputBytes {
-		return out
+		return out, false
 	}
 	cut := out[:maxLoadedSkillOutputBytes]
 	for len(cut) > 0 && !utf8.ValidString(cut) {
 		cut = cut[:len(cut)-1]
 	}
-	return cut + "\n\n[... skill output truncated to fit tool output budget ...]"
+	return cut + "\n\n[... skill output truncated to fit tool output budget ...]", true
 }
 
 // Registry stores named tools safely for lookup and schema export.

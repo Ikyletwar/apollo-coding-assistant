@@ -185,6 +185,9 @@ func (b *Boundary) AuthorizeWritePreview(ctx context.Context, sess *SessionConte
 
 func requestApproval(ctx context.Context, sess *SessionContext, req ApprovalRequest) error {
 	if sess == nil || sess.Approve == nil {
+		if sess != nil {
+			sess.SetApprovalSource("unavailable")
+		}
 		return fmt.Errorf("approval required for %s (%s), but no approval handler is configured", req.ToolName, req.Path)
 	}
 	secrets := sess.getSecretValues()
@@ -194,11 +197,14 @@ func requestApproval(ctx context.Context, sess *SessionContext, req ApprovalRequ
 	req.Diff = redact.Text(req.Diff, secrets)
 	ok, err := sess.Approve(ctx, req)
 	if err != nil {
+		sess.SetApprovalSource("error")
 		return fmt.Errorf("approval prompt failed: %w", err)
 	}
 	if !ok {
+		sess.SetApprovalSource("denied")
 		return fmt.Errorf("operation denied by user for %s (%s)", req.ToolName, req.Path)
 	}
+	sess.SetApprovalSource("user")
 	return nil
 }
 

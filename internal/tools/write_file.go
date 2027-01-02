@@ -72,8 +72,9 @@ func (t *WriteFileTool) Execute(ctx context.Context, sess *SessionContext, args 
 		preview = fmt.Sprintf("Write %d bytes to %s [OUTSIDE PROJECT ROOT]", len(in.Content), canonical)
 	}
 	if err := t.boundary.AuthorizeWritePreview(ctx, sess, "write_file", canonical, relSlash, inside, preview, diffPreview); err != nil {
-		return ExecResult{IsError: true, Output: err.Error()}, nil
+		return ExecResult{IsError: true, Output: err.Error(), ApprovalSource: ResolveApprovalSource(sess, DefaultApprovalSource(sess))}, nil
 	}
+	approvalSource := ResolveApprovalSource(sess, DefaultApprovalSource(sess))
 
 	unlock := t.locks.Lock(canonical)
 	defer unlock()
@@ -100,10 +101,11 @@ func (t *WriteFileTool) Execute(ctx context.Context, sess *SessionContext, args 
 	sess.invalidatePath(canonical)
 
 	return ExecResult{
-		Output:      fmt.Sprintf("Wrote %d bytes to %s", len(data), relSlash),
-		Summary:     fmt.Sprintf("Wrote %s (%dB)", relSlash, len(data)),
-		Diff:        diffPreview,
-		Mutated:     true,
-		MutatedPath: canonical,
+		Output:         fmt.Sprintf("Wrote %d bytes to %s", len(data), relSlash),
+		Summary:        fmt.Sprintf("Wrote %s (%dB)", relSlash, len(data)),
+		Diff:           diffPreview,
+		Mutated:        true,
+		MutatedPath:    canonical,
+		ApprovalSource: approvalSource,
 	}, nil
 }

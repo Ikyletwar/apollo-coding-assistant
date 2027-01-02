@@ -88,8 +88,9 @@ func (t *EditFileTool) Execute(ctx context.Context, sess *SessionContext, args j
 		preview = fmt.Sprintf("Edit %s [OUTSIDE PROJECT ROOT]: replace %d chars with %d chars", canonical, len(in.OldString), len(in.NewString))
 	}
 	if err := t.boundary.AuthorizeWritePreview(ctx, sess, "edit_file", canonical, relSlash, inside, preview, diffPreview); err != nil {
-		return ExecResult{IsError: true, Output: err.Error()}, nil
+		return ExecResult{IsError: true, Output: err.Error(), ApprovalSource: ResolveApprovalSource(sess, DefaultApprovalSource(sess))}, nil
 	}
+	approvalSource := ResolveApprovalSource(sess, DefaultApprovalSource(sess))
 
 	unlock := t.locks.Lock(canonical)
 	defer unlock()
@@ -150,11 +151,12 @@ func (t *EditFileTool) Execute(ctx context.Context, sess *SessionContext, args j
 	}
 
 	return ExecResult{
-		Output:      output,
-		Summary:     summary,
-		Diff:        diffText,
-		Mutated:     true,
-		MutatedPath: canonical,
+		Output:         output,
+		Summary:        summary,
+		Diff:           diffText,
+		Mutated:        true,
+		MutatedPath:    canonical,
+		ApprovalSource: approvalSource,
 	}, nil
 }
 

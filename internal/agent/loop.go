@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"strings"
 	"sync"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/apollo-cli/apollo/internal/config"
 	"github.com/apollo-cli/apollo/internal/db"
 	"github.com/apollo-cli/apollo/internal/provider"
+	"github.com/apollo-cli/apollo/internal/redact"
 	"github.com/apollo-cli/apollo/internal/tools"
 )
 
@@ -34,6 +36,11 @@ type Config struct {
 	SystemSuffix     string
 	ThinkingLevel    provider.ThinkingLevel
 	MaxTokens        int
+
+	// DebugLog optionally receives bounded, redacted structured JSON lines for
+	// diagnostics, tool timings, retries, compaction, and approvals. It never
+	// receives prompt/tool content or secret values.
+	DebugLog io.Writer
 
 	// Runtime safety limits. Zero values select safe defaults (or unlimited
 	// for budgets/timeouts).
@@ -74,6 +81,18 @@ type Event struct {
 	IsError  bool
 	Kind     string
 	Err      error
+
+	// Structured diagnostic fields. These never include prompt/tool content by
+	// default and are safe for headless JSON output and redacted debug logs.
+	RequestID          string
+	Generation         uint64
+	Attempt            int
+	EstimatedTokens    int
+	ActualTokens       int
+	TruncationReason   string
+	ApprovalSource     string
+	ProviderErrorClass string
+	Duration           time.Duration
 }
 
 type Agent struct {
@@ -89,7 +108,90 @@ type Agent struct {
 	lastVerification *VerificationReport
 	secretValues     []string
 	sessionCtx       *tools.SessionContext
+	requestSeq       int64
+	runGeneration    uint64
+	debugMu          sync.Mutex
 	mu               sync.Mutex
+}
+
+func (a *Agent) nextRequestID() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.requestSeq++
+	return fmt.Sprintf("req-%d", a.requestSeq)
+}
+
+func (a *Agent) currentSecretValues() []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]string(nil), a.secretValues...)
+}
+
+type diagnosticLogRecord struct {
+	Time               string `json:"time"`
+	SessionID          string `json:"session_id,omitempty"`
+	Type               string `json:"type"`
+	Kind               string `json:"kind,omitempty"`
+	Tool               string `json:"tool,omitempty"`
+	RequestID          string `json:"request_id,omitempty"`
+	Generation         uint64 `json:"generation,omitempty"`
+	Attempt            int    `json:"attempt,omitempty"`
+	EstimatedTokens    int    `json:"estimated_tokens,omitempty"`
+	ActualTokens       int    `json:"actual_tokens,omitempty"`
+	TruncationReason   string `json:"truncation_reason,omitempty"`
+	ApprovalSource     string `json:"approval_source,omitempty"`
+	ProviderErrorClass string `json:"provider_error_class,omitempty"`
+	DurationMS         int64  `json:"duration_ms,omitempty"`
+	IsError            bool   `json:"is_error,omitempty"`
+	Summary            string `json:"summary,omitempty"`
+	Error              string `json:"error,omitempty"`
+}
+
+func writeDiagnosticLog(w io.Writer, mu *sync.Mutex, sessionID string, ev Event, secrets []string) {
+	if w == nil {
+		return
+	}
+	switch ev.Type {
+	case EventTextDelta, EventThinkingDelta, EventThinkingDone, EventToolPreparing:
+		return
+	}
+	rec := diagnosticLogRecord{
+		Time:               time.Now().UTC().Format(time.RFC3339Nano),
+		SessionID:          sessionID,
+		Type:               string(ev.Type),
+		Kind:               ev.Kind,
+		RequestID:          ev.RequestID,
+		Generation:         ev.Generation,
+		Attempt:            ev.Attempt,
+		EstimatedTokens:    ev.EstimatedTokens,
+		ActualTokens:       ev.ActualTokens,
+		TruncationReason:   ev.TruncationReason,
+		ApprovalSource:     ev.ApprovalSource,
+		ProviderErrorClass: ev.ProviderErrorClass,
+		DurationMS:         ev.Duration.Milliseconds(),
+		IsError:            ev.IsError,
+		Summary:            redact.Text(ev.Summary, secrets),
+	}
+	if ev.ToolCall != nil {
+		rec.Tool = ev.ToolCall.Name
+	}
+	if ev.Result != nil && ev.ApprovalSource == "" {
+		rec.ApprovalSource = ev.Result.ApprovalSource
+	}
+	if ev.Err != nil {
+		rec.Error = redact.Text(ev.Err.Error(), secrets)
+		if rec.ProviderErrorClass == "" {
+			rec.ProviderErrorClass = string(provider.ClassifyError(ev.Err))
+		}
+	}
+	line, err := json.Marshal(rec)
+	if err != nil {
+		return
+	}
+	line = append(line, '\n')
+	mu.Lock()
+	_, _ = w.Write(line)
+	mu.Unlock()
 }
 
 func New(cfg Config) *Agent {
@@ -788,8 +890,19 @@ func (a *Agent) Run(ctx context.Context, userPrompt string, onEvent func(Event))
 	}
 	defer cancel()
 
+	a.mu.Lock()
+	a.runGeneration++
+	generation := a.runGeneration
+	debugLog := a.cfg.DebugLog
+	sessionID := a.cfg.SessionID
+	a.mu.Unlock()
+
 	var emitMu sync.Mutex
 	emit := func(ev Event) {
+		if ev.Generation == 0 {
+			ev.Generation = generation
+		}
+		writeDiagnosticLog(debugLog, &a.debugMu, sessionID, ev, a.currentSecretValues())
 		if onEvent != nil {
 			emitMu.Lock()
 			onEvent(ev)
@@ -882,10 +995,11 @@ func (a *Agent) Run(ctx context.Context, userPrompt string, onEvent func(Event))
 		if err := contextErr(); err != nil {
 			return finalText.String(), err
 		}
+		requestID := a.nextRequestID()
 		iterations++
 		if iterations > maxIterations {
 			err := fmt.Errorf("maximum iterations limit (%d) reached without a final response", maxIterations)
-			emit(Event{Type: EventError, Err: err})
+			emit(Event{Type: EventError, Err: err, RequestID: requestID})
 			return finalText.String(), err
 		}
 
@@ -918,7 +1032,7 @@ func (a *Agent) Run(ctx context.Context, userPrompt string, onEvent func(Event))
 			usedTotal := usageTotals.Total()
 			if usedTotal >= tokenBudget {
 				err := fmt.Errorf("token budget exceeded (%d/%d tokens)", usedTotal, tokenBudget)
-				emit(Event{Type: EventError, Err: err})
+				emit(Event{Type: EventError, Err: err, RequestID: requestID, ActualTokens: usedTotal})
 				return finalText.String(), err
 			}
 		}
@@ -967,27 +1081,34 @@ func (a *Agent) Run(ctx context.Context, userPrompt string, onEvent func(Event))
 		// Preflight compaction is repeatable across the run: each request is
 		// re-evaluated, so tool-heavy runs can compact again when pressure grows.
 		compactionTriggered := cm != nil && maxCtx > 0 && cm.ShouldAutoCompact(pressure, maxCtx)
+		var compactionDuration time.Duration
+		var compactionBefore, compactionAfter int
+		compactionSummary := ""
+		compactionRan := false
 		if compactionTriggered {
 			a.mu.Lock()
 			compactionInput := cloneMessageSlice(a.messages)
 			a.mu.Unlock()
+			compactionStart := time.Now()
 			summary, compacted, cErr := a.compactHistory(runCtx, compactionInput)
+			compactionDuration = time.Since(compactionStart)
 			if cErr != nil {
-				emit(Event{Type: EventDiagnostic, Kind: "compaction_error", IsError: true, Err: cErr})
+				emit(Event{Type: EventDiagnostic, Kind: "compaction_error", IsError: true, Err: cErr, RequestID: requestID, ProviderErrorClass: string(provider.ClassifyError(cErr))})
 				err := fmt.Errorf("automatic context compaction failed: %w", cErr)
-				emit(Event{Type: EventError, Err: err})
+				emit(Event{Type: EventError, Err: err, RequestID: requestID, ProviderErrorClass: string(provider.ClassifyError(err))})
 				return finalText.String(), err
 			}
 			if compacted {
-				if summary != "" {
-					emit(Event{Type: EventCompact, Summary: summary})
-				}
+				compactionRan = true
+				compactionSummary = summary
+				compactionBefore = estimated
 				a.mu.Lock()
 				currentMsgs = append([]provider.Message(nil), a.messages...)
 				a.mu.Unlock()
 				req.Messages = currentMsgs
 				estimated = provider.EstimateRequestTokens(req) + reserve
 				pressure = estimated
+				compactionAfter = estimated
 			}
 		}
 		if cm != nil && maxCtx > 0 && (estimated > maxCtx || (compactionTriggered && cm.ShouldAutoCompact(pressure, maxCtx))) {
@@ -1003,8 +1124,11 @@ func (a *Agent) Run(ctx context.Context, userPrompt string, onEvent func(Event))
 		}
 		if maxCtx > 0 && estimated > maxCtx {
 			err := fmt.Errorf("context window exceeded: estimated %d tokens (including %d output reserve) exceeds limit %d", estimated, reserve, maxCtx)
-			emit(Event{Type: EventError, Err: err})
+			emit(Event{Type: EventError, Err: err, RequestID: requestID, EstimatedTokens: estimated, TruncationReason: "context_window_exceeded"})
 			return finalText.String(), err
+		}
+		if compactionRan && compactionSummary != "" {
+			emit(Event{Type: EventCompact, Summary: compactionSummary, RequestID: requestID, Kind: "compaction", EstimatedTokens: compactionBefore, ActualTokens: compactionAfter, TruncationReason: "auto_compaction", Duration: compactionDuration})
 		}
 
 		var stepText strings.Builder
@@ -1015,6 +1139,8 @@ func (a *Agent) Run(ctx context.Context, userPrompt string, onEvent func(Event))
 		var streamErr error
 
 		streamCtx := provider.WithAttemptBudget(runCtx, provider.DefaultRetryPolicy().MaxRetries+1)
+		var streamStarted time.Time
+		var attemptUsed int
 	streamLoop:
 		for attempt := 0; attempt <= maxStreamRetries; attempt++ {
 			stepText.Reset()
@@ -1023,6 +1149,8 @@ func (a *Agent) Run(ctx context.Context, userPrompt string, onEvent func(Event))
 			toolCalls = nil
 			actualUsage = nil
 			streamErr = nil
+			attemptUsed = attempt + 1
+			streamStarted = time.Now()
 
 			stream, err := prov.ChatStream(streamCtx, req)
 			if err != nil {
@@ -1030,13 +1158,13 @@ func (a *Agent) Run(ctx context.Context, userPrompt string, onEvent func(Event))
 					return finalText.String(), ctxErr
 				}
 				if provider.IsRetryable(err) && attempt < maxStreamRetries {
-					emit(Event{Type: EventDiagnostic, Kind: "stream_retry", Summary: fmt.Sprintf("retrying stream start (%d/%d): %v", attempt+1, maxStreamRetries, err), Err: err})
+					emit(Event{Type: EventDiagnostic, Kind: "stream_retry", Summary: fmt.Sprintf("retrying stream start (%d/%d): %v", attempt+1, maxStreamRetries, err), Err: err, RequestID: requestID, Attempt: attemptUsed, EstimatedTokens: estimated, ProviderErrorClass: string(provider.ClassifyError(err)), Duration: time.Since(streamStarted)})
 					if waitErr := waitForRetry(runCtx, attempt); waitErr != nil {
 						return finalText.String(), waitErr
 					}
 					continue streamLoop
 				}
-				emit(Event{Type: EventError, Err: err})
+				emit(Event{Type: EventError, Err: err, RequestID: requestID, Attempt: attemptUsed, EstimatedTokens: estimated, ProviderErrorClass: string(provider.ClassifyError(err)), Duration: time.Since(streamStarted)})
 				return finalText.String(), err
 			}
 
@@ -1088,7 +1216,7 @@ func (a *Agent) Run(ctx context.Context, userPrompt string, onEvent func(Event))
 				// failure; after exhausting retries it fails explicitly.
 				streamErr = fmt.Errorf("provider returned an empty response")
 				if attempt < maxStreamRetries {
-					emit(Event{Type: EventDiagnostic, Kind: "stream_retry", Summary: fmt.Sprintf("retrying empty response (%d/%d)", attempt+1, maxStreamRetries), Err: streamErr})
+					emit(Event{Type: EventDiagnostic, Kind: "stream_retry", Summary: fmt.Sprintf("retrying empty response (%d/%d)", attempt+1, maxStreamRetries), Err: streamErr, RequestID: requestID, Attempt: attemptUsed, EstimatedTokens: estimated, ProviderErrorClass: string(provider.ClassifyError(streamErr)), Duration: time.Since(streamStarted)})
 					if waitErr := waitForRetry(runCtx, attempt); waitErr != nil {
 						return finalText.String(), waitErr
 					}
@@ -1099,7 +1227,7 @@ func (a *Agent) Run(ctx context.Context, userPrompt string, onEvent func(Event))
 			// Only retry failures that produced no partial output; retrying
 			// after deltas were already shown would duplicate or corrupt text.
 			if !hasOutput && provider.IsRetryable(streamErr) && attempt < maxStreamRetries {
-				emit(Event{Type: EventDiagnostic, Kind: "stream_retry", Summary: fmt.Sprintf("retrying failed stream (%d/%d): %v", attempt+1, maxStreamRetries, streamErr), Err: streamErr})
+				emit(Event{Type: EventDiagnostic, Kind: "stream_retry", Summary: fmt.Sprintf("retrying failed stream (%d/%d): %v", attempt+1, maxStreamRetries, streamErr), Err: streamErr, RequestID: requestID, Attempt: attemptUsed, EstimatedTokens: estimated, ProviderErrorClass: string(provider.ClassifyError(streamErr)), Duration: time.Since(streamStarted)})
 				if waitErr := waitForRetry(runCtx, attempt); waitErr != nil {
 					return finalText.String(), waitErr
 				}
@@ -1116,11 +1244,11 @@ func (a *Agent) Run(ctx context.Context, userPrompt string, onEvent func(Event))
 			return finalText.String(), context.Canceled
 		}
 		if streamErr != nil {
-			emit(Event{Type: EventError, Err: streamErr})
+			emit(Event{Type: EventError, Err: streamErr, RequestID: requestID, Attempt: attemptUsed, EstimatedTokens: estimated, ProviderErrorClass: string(provider.ClassifyError(streamErr)), Duration: time.Since(streamStarted)})
 			if stepText.Len() > 0 {
 				// Preserve already-streamed text as explicit partial output so
 				// callers never mistake it for a complete response.
-				emit(Event{Type: EventDiagnostic, Kind: "partial_response", IsError: true, Summary: "stream interrupted before completion; preserving partial output", Err: streamErr})
+				emit(Event{Type: EventDiagnostic, Kind: "partial_response", IsError: true, Summary: "stream interrupted before completion; preserving partial output", Err: streamErr, RequestID: requestID, Attempt: attemptUsed, EstimatedTokens: estimated, ProviderErrorClass: string(provider.ClassifyError(streamErr)), Duration: time.Since(streamStarted)})
 				if finalText.Len() > 0 {
 					finalText.WriteString("\n\n")
 				}
@@ -1142,7 +1270,7 @@ func (a *Agent) Run(ctx context.Context, userPrompt string, onEvent func(Event))
 		recUsage := a.tokenCounter.Record(req, stepText.String(), stepThinking.String(), actualUsage)
 		a.mu.Unlock()
 
-		emit(Event{Type: EventUsage, Usage: &recUsage})
+		emit(Event{Type: EventUsage, Usage: &recUsage, RequestID: requestID, Attempt: attemptUsed, EstimatedTokens: estimated, ActualTokens: recUsage.Total(), Duration: time.Since(streamStarted)})
 		if len(toolCalls) == 0 && (stepText.String() != "" || len(thinkingBlocks) > 0) {
 			reportPersistenceError(a.persistStructuredMessage(turn, assistantMsg))
 		}
@@ -1158,12 +1286,12 @@ func (a *Agent) Run(ctx context.Context, userPrompt string, onEvent func(Event))
 				a.messages = append(a.messages, toolMsg)
 				a.mu.Unlock()
 				reportPersistenceError(a.persistTurnMessages(turn, assistantMsg, toolMsg))
-				emit(Event{Type: EventError, Err: err})
+				emit(Event{Type: EventError, Err: err, RequestID: requestID})
 				return finalText.String(), err
 			}
 			sess := a.buildSessionContext(turn)
 			var callMutated bool
-			results, callMutated := a.executeToolCallsParallel(runCtx, sess, toolCalls, emit, toolOutputTokenLimit(maxCtx))
+			results, callMutated := a.executeToolCallsParallel(runCtx, sess, toolCalls, emit, toolOutputTokenLimit(maxCtx), generation, requestID)
 			if callMutated {
 				mutated = true
 			}
@@ -1222,7 +1350,7 @@ func (a *Agent) Run(ctx context.Context, userPrompt string, onEvent func(Event))
 		}
 		appendVerificationReport(&finalText, report)
 		err := &VerificationError{Report: report}
-		emit(Event{Type: EventError, Err: err})
+		emit(Event{Type: EventError, Err: err, RequestID: requestID})
 		return finalText.String(), err
 	}
 }
@@ -1237,34 +1365,57 @@ func (a *Agent) executeToolCallsParallel(
 	calls []provider.ToolCall,
 	emit func(Event),
 	maxOutputTokens int,
+	generation uint64,
+	requestID string,
 ) ([]provider.ToolResult, bool) {
 	outcomes := tools.ExecuteToolCallsParallelWithBoundary(ctx, a.cfg.Boundary, calls, a.cfg.AppConfig.MaxParallelToolCalls, func(ctx context.Context, call provider.ToolCall) (tools.ExecResult, error) {
+		callSess := sess
+		if sess != nil {
+			callSess = sess.ForkForCall(sess.Turn, sess.Mode, sess.Approve, sess.Snapshots)
+		}
+		start := time.Now()
 		if a.cfg.Registry == nil {
-			return tools.ExecResult{IsError: true, Output: "tool registry is not configured"}, nil
+			return tools.ExecResult{IsError: true, Output: "tool registry is not configured", Duration: time.Since(start), ApprovalSource: tools.ResolveApprovalSource(callSess, tools.DefaultApprovalSource(callSess))}, nil
 		}
 		impl, ok := a.cfg.Registry.Get(call.Name)
 		if !ok {
-			return tools.ExecResult{IsError: true, Output: fmt.Sprintf("unknown tool %q", call.Name)}, nil
+			return tools.ExecResult{IsError: true, Output: fmt.Sprintf("unknown tool %q", call.Name), Duration: time.Since(start), ApprovalSource: tools.ResolveApprovalSource(callSess, tools.DefaultApprovalSource(callSess))}, nil
 		}
 		args := call.Arguments
 		if len(args) == 0 {
 			args = json.RawMessage(`{}`)
 		}
-		return impl.Execute(ctx, sess, args)
+		res, err := impl.Execute(ctx, callSess, args)
+		if res.Duration == 0 {
+			res.Duration = time.Since(start)
+		}
+		if res.ApprovalSource == "" {
+			res.ApprovalSource = tools.ResolveApprovalSource(callSess, tools.DefaultApprovalSource(callSess))
+		}
+		if res.TruncationReason == "" {
+			framed := tools.FrameUntrustedToolOutput(call.Name, res.Output)
+			if _, truncated := tools.LimitToolOutputWithStatus(framed, maxOutputTokens); truncated {
+				res.TruncationReason = "tool_output_limit"
+			}
+		}
+		return res, err
 	}, tools.ParallelHooks{
-		OnStart: func(_ int, call provider.ToolCall) { emit(Event{Type: EventToolStart, ToolCall: &call}) },
+		OnStart: func(_ int, call provider.ToolCall) {
+			emit(Event{Type: EventToolStart, ToolCall: &call, RequestID: requestID, Generation: generation})
+		},
 		OnEnd: func(_ int, call provider.ToolCall, result tools.ExecResult) {
-			emit(Event{Type: EventToolEnd, ToolCall: &call, Result: &result})
+			emit(Event{Type: EventToolEnd, ToolCall: &call, Result: &result, RequestID: requestID, Generation: generation, ApprovalSource: result.ApprovalSource, TruncationReason: result.TruncationReason, Duration: result.Duration})
 		},
 	})
 	results := make([]provider.ToolResult, len(outcomes))
 	mutated := false
 	for i, outcome := range outcomes {
 		res := outcome.ExecResult
+		limited, _ := tools.LimitToolOutputWithStatus(tools.FrameUntrustedToolOutput(outcome.Call.Name, res.Output), maxOutputTokens)
 		results[i] = provider.ToolResult{
 			ToolCallID: outcome.Call.ID,
 			Name:       outcome.Call.Name,
-			Content:    tools.LimitToolOutput(tools.FrameUntrustedToolOutput(outcome.Call.Name, res.Output), maxOutputTokens),
+			Content:    limited,
 			IsError:    res.IsError,
 		}
 		if res.Mutated || strings.TrimSpace(res.MutatedPath) != "" {

@@ -162,11 +162,13 @@ func (t *ReadFileTool) Execute(ctx context.Context, sess *SessionContext, args j
 	}
 
 	var b strings.Builder
+	lineClipped := false
 	for i := startIdx; i < endIdx; i++ {
 		lineNum := i + 1
 		lineText := lines[i]
 		if len(lineText) > maxLineChars {
 			lineText = lineText[:maxLineChars] + "... [line truncated]"
+			lineClipped = true
 		}
 		fmt.Fprintf(&b, "%d | %s\n", lineNum, lineText)
 	}
@@ -187,9 +189,16 @@ func (t *ReadFileTool) Execute(ctx context.Context, sess *SessionContext, args j
 		LineCount:   totalLines,
 	})
 
+	truncationReason := ""
+	if truncated {
+		truncationReason = "read_range_limit"
+	} else if lineClipped {
+		truncationReason = "read_line_limit"
+	}
 	return ExecResult{
-		Output:  strings.TrimRight(b.String(), "\n"),
-		Summary: fmt.Sprintf("Read %s (L%d-%d/%d)", relSlash, offset, endIdx, totalLines),
+		Output:           strings.TrimRight(b.String(), "\n"),
+		Summary:          fmt.Sprintf("Read %s (L%d-%d/%d)", relSlash, offset, endIdx, totalLines),
+		TruncationReason: truncationReason,
 	}, nil
 }
 

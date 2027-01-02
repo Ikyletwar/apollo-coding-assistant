@@ -103,9 +103,11 @@ func (t *BashTool) Execute(ctx context.Context, sess *SessionContext, args json.
 	}
 
 	if err := t.authorizeCommand(ctx, sess, cmdStr, canonicalDir, inside); err != nil {
-		return ExecResult{IsError: true, Output: err.Error()}, nil
+		return ExecResult{IsError: true, Output: err.Error(), ApprovalSource: ResolveApprovalSource(sess, DefaultApprovalSource(sess))}, nil
 	}
-	return t.runBash(ctx, cmdStr, canonicalDir, relDir, in.TimeoutSec, sess.getMode() != ModeAdmin), nil
+	res := t.runBash(ctx, cmdStr, canonicalDir, relDir, in.TimeoutSec, sess.getMode() != ModeAdmin)
+	res.ApprovalSource = ResolveApprovalSource(sess, DefaultApprovalSource(sess))
+	return res, nil
 }
 
 // ExecuteTrusted executes an operator-configured command without interactive
@@ -120,7 +122,9 @@ func (t *BashTool) ExecuteTrusted(ctx context.Context, sess *SessionContext, arg
 	if sess.getMode() != ModeAdmin && isFatalDestructiveCommand(cmdStr) {
 		return ExecResult{IsError: true, Output: fmt.Sprintf("blocked fatal destructive verification command: %s", cmdStr)}, nil
 	}
-	return t.runBash(ctx, cmdStr, canonicalDir, relDir, in.TimeoutSec, true), nil
+	res := t.runBash(ctx, cmdStr, canonicalDir, relDir, in.TimeoutSec, true)
+	res.ApprovalSource = "trusted"
+	return res, nil
 }
 
 func (t *BashTool) parseArgs(args json.RawMessage) (bashArgs, string, string, string, bool, *ExecResult) {
@@ -193,22 +197,26 @@ func (t *BashTool) runBash(ctx context.Context, cmdStr, canonicalDir, relDir str
 		}
 	}
 
-	formatted := formatBashOutput(outBuf.String())
+	formatted, formattedTruncated := formatBashOutput(outBuf.String())
 	summary := summarizeCommand(cmdStr, relDir)
 
+	truncationReason := ""
+	if formattedTruncated {
+		truncationReason = "bash_output_limit"
+	}
 	if canceled {
 		msg := fmt.Sprintf("Command canceled: %s", cmdStr)
 		if formatted != "" {
 			msg += "\n\n" + formatted
 		}
-		return ExecResult{IsError: true, Output: msg, Summary: "Canceled " + summary}
+		return ExecResult{IsError: true, Output: msg, Summary: "Canceled " + summary, TruncationReason: truncationReason}
 	}
 	if timedOut {
 		msg := fmt.Sprintf("Command timed out after %ds: %s", timeoutSec, cmdStr)
 		if formatted != "" {
 			msg += "\n\n" + formatted
 		}
-		return ExecResult{IsError: true, Output: msg, Summary: "Timed out " + summary}
+		return ExecResult{IsError: true, Output: msg, Summary: "Timed out " + summary, TruncationReason: truncationReason}
 	}
 	if runErr != nil {
 		exitCode := -1
@@ -222,7 +230,7 @@ func (t *BashTool) runBash(ctx context.Context, cmdStr, canonicalDir, relDir str
 		} else {
 			msg += "\n" + runErr.Error()
 		}
-		return ExecResult{IsError: true, Output: msg, Summary: fmt.Sprintf("Failed (exit %d) %s", exitCode, summary)}
+		return ExecResult{IsError: true, Output: msg, Summary: fmt.Sprintf("Failed (exit %d) %s", exitCode, summary), TruncationReason: truncationReason}
 	}
 
 	if formatted == "" {
@@ -230,8 +238,9 @@ func (t *BashTool) runBash(ctx context.Context, cmdStr, canonicalDir, relDir str
 	}
 	policy := EvaluateShellExecutionPolicy(cmdStr)
 	return ExecResult{
-		Output:  formatted,
-		Summary: "Ran " + summary,
+		Output:           formatted,
+		Summary:          "Ran " + summary,
+		TruncationReason: truncationReason,
 		// Shell commands are treated as potentially mutating because command
 		// semantics cannot be classified reliably from their text. This keeps
 		// post-run verification enabled by default.
@@ -332,24 +341,27 @@ func sanitizedEnvironment(secretValues []string) []string {
 	return filtered
 }
 
-func formatBashOutput(raw string) string {
+func formatBashOutput(raw string) (string, bool) {
 	if raw == "" {
-		return ""
+		return "", false
 	}
 	norm := strings.ReplaceAll(raw, "\r\n", "\n")
 	lines := strings.Split(norm, "\n")
 	if len(lines) > 0 && lines[len(lines)-1] == "" && strings.HasSuffix(norm, "\n") {
 		lines = lines[:len(lines)-1]
 	}
+	truncated := outBufTruncated(raw)
 	for i := range lines {
 		if len(lines[i]) > maxBashLineChars {
 			lines[i] = lines[i][:maxBashLineChars] + "... [line truncated]"
+			truncated = true
 		}
 	}
 
 	if len(lines) <= maxBashOutputLines {
-		return strings.Join(lines, "\n")
+		return strings.Join(lines, "\n"), truncated
 	}
+	truncated = true
 
 	omitted := len(lines) - (bashHeadLines + bashTailLines)
 	if omitted < 0 {
@@ -373,7 +385,11 @@ func formatBashOutput(raw string) string {
 			b.WriteByte('\n')
 		}
 	}
-	return b.String()
+	return b.String(), truncated
+}
+
+func outBufTruncated(raw string) bool {
+	return strings.Contains(raw, "[raw output byte cap reached]")
 }
 
 func summarizeCommand(cmdStr, relDir string) string {

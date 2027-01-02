@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/apollo-cli/apollo/internal/db"
 	"github.com/apollo-cli/apollo/internal/provider"
@@ -90,10 +91,35 @@ type SessionContext struct {
 	Snapshots SnapshotRecorder
 	Depth     int
 
-	mu           sync.RWMutex
-	reads        *readStateStore
-	secretValues []string
+	mu             sync.RWMutex
+	reads          *readStateStore
+	secretValues   []string
+	approvalSource string
 }
+
+// SetApprovalSource records how the current tool call's permission decision
+// was reached (for example user, denied, unavailable, or mode:yolo). Forks are
+// per-call, so concurrent tools never overwrite each other's source.
+func (s *SessionContext) SetApprovalSource(source string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.approvalSource = strings.TrimSpace(source)
+	s.mu.Unlock()
+}
+
+func (s *SessionContext) getApprovalSource() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.approvalSource
+}
+
+// GetApprovalSource returns the recorded approval source for this call.
+func (s *SessionContext) GetApprovalSource() string { return s.getApprovalSource() }
 
 // NewSessionContext initializes a thread-safe per-session tool context.
 func NewSessionContext(sessionID string, turn int64, mode PermissionMode, approve ApprovalFunc, snapshots SnapshotRecorder) *SessionContext {
@@ -316,10 +342,34 @@ type TrustedExecutor interface {
 
 // ExecResult contains structured output for the model and human/TUI display.
 type ExecResult struct {
-	Output      string
-	Summary     string
-	Diff        string
-	IsError     bool
-	Mutated     bool
-	MutatedPath string
+	Output           string
+	Summary          string
+	Diff             string
+	IsError          bool
+	Mutated          bool
+	MutatedPath      string
+	ApprovalSource   string
+	TruncationReason string
+	Duration         time.Duration
+}
+
+// ResolveApprovalSource returns the per-call approval source when a prompt or
+// denial occurred, otherwise the supplied automatic-mode fallback.
+func ResolveApprovalSource(sess *SessionContext, fallback string) string {
+	if src := sess.getApprovalSource(); src != "" {
+		return src
+	}
+	return fallback
+}
+
+// DefaultApprovalSource labels automatic decisions made without prompting.
+func DefaultApprovalSource(sess *SessionContext) string {
+	if sess == nil {
+		return ""
+	}
+	mode := sess.getMode()
+	if mode == "" {
+		return ""
+	}
+	return "mode:" + string(mode)
 }
