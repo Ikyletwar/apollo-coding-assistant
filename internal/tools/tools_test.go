@@ -714,3 +714,33 @@ func TestPromptInjectionCannotAccessShellSecretsBeyondPolicy(t *testing.T) {
 		t.Fatalf("approval preview leaked secret: summary=%q preview=%q", previewReq.Summary, previewReq.Preview)
 	}
 }
+
+func TestLoadSkillCapsResourceListing(t *testing.T) {
+	globalDir := t.TempDir()
+	projectDir := t.TempDir()
+	skillDir := filepath.Join(globalDir, "skills", "many-resources")
+	refDir := filepath.Join(skillDir, "references")
+	if err := os.MkdirAll(refDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("---\nname: many-resources\ndescription: Resource cap test\n---\nBody."), 0644); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 30; i++ {
+		if err := os.WriteFile(filepath.Join(refDir, fmt.Sprintf("guide-%02d.md", i)), []byte("x"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tool := NewLoadSkillTool(globalDir, projectDir)
+	sess := NewSessionContext("s1", 1, ModeYOLO, nil, nil)
+	res, err := tool.Execute(context.Background(), sess, json.RawMessage(`{"name":"many-resources"}`))
+	if err != nil || res.IsError {
+		t.Fatalf("load_skill failed: err=%v res=%+v", err, res)
+	}
+	if strings.Count(res.Output, "references/") != maxLoadedSkillResources {
+		t.Fatalf("expected %d listed resources, got %d", maxLoadedSkillResources, strings.Count(res.Output, "references/"))
+	}
+	if !strings.Contains(res.Output, "(+10 more resources)") {
+		t.Fatalf("missing omitted-resource notice: %q", res.Output)
+	}
+}

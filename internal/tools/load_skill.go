@@ -48,7 +48,19 @@ type loadSkillArgs struct {
 	Resource string `json:"resource"`
 }
 
-const maxLoadedSkillOutputBytes = 72 * 1024
+const (
+	maxLoadedSkillOutputBytes  = 72 * 1024
+	maxLoadedSkillResources    = 20
+	maxLoadedSkillResourcePath = 160
+)
+
+func truncateSkillRunes(s string, max int) string {
+	if max <= 0 || utf8.RuneCountInString(s) <= max {
+		return s
+	}
+	runes := []rune(s)
+	return string(runes[:max])
+}
 
 func (t *LoadSkillTool) Execute(ctx context.Context, _ *SessionContext, args json.RawMessage) (ExecResult, error) {
 	var in loadSkillArgs
@@ -85,8 +97,15 @@ func (t *LoadSkillTool) Execute(ctx context.Context, _ *SessionContext, args jso
 	fmt.Fprintf(&sb, "# Skill: %s (%s)\n\n%s", sk.Name, sk.Scope, strings.TrimSpace(sk.Body))
 	if len(sk.Resources) > 0 {
 		sb.WriteString("\n\n## Skill Resources (load with load_skill resource=...)\n")
-		for _, r := range sk.Resources {
-			fmt.Fprintf(&sb, "- %s (%d bytes)\n", r.Path, r.Size)
+		limit := len(sk.Resources)
+		if limit > maxLoadedSkillResources {
+			limit = maxLoadedSkillResources
+		}
+		for _, r := range sk.Resources[:limit] {
+			fmt.Fprintf(&sb, "- %s (%d bytes)\n", truncateSkillRunes(r.Path, maxLoadedSkillResourcePath), r.Size)
+		}
+		if len(sk.Resources) > limit {
+			fmt.Fprintf(&sb, "- ... (+%d more resources)\n", len(sk.Resources)-limit)
 		}
 	}
 	out := FrameUntrustedToolOutput("load_skill", boundSkillToolOutput(sb.String()))

@@ -522,21 +522,60 @@ func (a *Agent) buildSessionContext(turn int64) *tools.SessionContext {
 
 func formatSuffix(baseSuffix string, pins []string) string {
 	base := strings.TrimSpace(baseSuffix)
-	if len(pins) == 0 {
+	cleanPins := make([]string, 0, len(pins))
+	seen := make(map[string]bool, len(pins))
+	for _, p := range pins {
+		t := strings.TrimSpace(p)
+		if t == "" || seen[t] {
+			continue
+		}
+		seen[t] = true
+		cleanPins = append(cleanPins, t)
+	}
+	if len(cleanPins) == 0 {
 		return base
 	}
+	// Single source of truth for runtime pins: if the base suffix already
+	// contains a pinned-context section (for example from prompt.Build), replace
+	// it instead of emitting a duplicate copy.
+	base = stripPinnedSessionContext(base)
 	var b strings.Builder
 	if base != "" {
 		b.WriteString(base)
 		b.WriteString("\n\n")
 	}
 	b.WriteString("# Pinned Session Context\n")
-	for i, p := range pins {
-		if t := strings.TrimSpace(p); t != "" {
-			fmt.Fprintf(&b, "%d. %s\n", i+1, t)
-		}
+	for i, p := range cleanPins {
+		fmt.Fprintf(&b, "%d. %s\n", i+1, p)
 	}
 	return strings.TrimSpace(b.String())
+}
+
+// stripPinnedSessionContext removes any pinned-session block from a dynamic
+// suffix so Agent pins and prompt-built pins can never be sent twice.
+func stripPinnedSessionContext(suffix string) string {
+	if !strings.Contains(suffix, "# Pinned Session Context") {
+		return strings.TrimSpace(suffix)
+	}
+	lines := strings.Split(suffix, "\n")
+	kept := make([]string, 0, len(lines))
+	skipping := false
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "# Pinned Session Context") {
+			skipping = true
+			continue
+		}
+		if skipping {
+			if strings.HasPrefix(trimmed, "# ") {
+				skipping = false
+			} else {
+				continue
+			}
+		}
+		kept = append(kept, line)
+	}
+	return strings.TrimSpace(strings.Join(kept, "\n"))
 }
 
 func (a *Agent) effectiveSuffix() string {

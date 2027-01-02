@@ -543,8 +543,10 @@ You are Apollo, a fast, surgical, and token-efficient software engineering assis
 	// Dynamic suffix (pinned session notes) kept separate so prefix cache stays hot.
 	var dynamicParts []string
 	var cleanPins []string
+	seenPins := make(map[string]bool, len(opts.Pins))
 	for _, p := range opts.Pins {
-		if t := strings.TrimSpace(p); t != "" {
+		if t := strings.TrimSpace(p); t != "" && !seenPins[t] {
+			seenPins[t] = true
 			cleanPins = append(cleanPins, t)
 		}
 	}
