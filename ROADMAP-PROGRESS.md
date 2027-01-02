@@ -34,7 +34,7 @@ Source audit: `/home/nihongo/.opencode/plan/apollo-production-audit-roadmap.md`
 | Fase | Status | Progress | Catatan |
 |---|---|---|---|
 | P0 — Production safety/correctness blockers | DONE | 6/6 | Selesai di `4983438`; lanjut hardening `/connect` + live catalog |
-| P1 — Production hardening | ACTIVE | 0/8 | Mulai dari APO-P1-01 |
+| P1 — Production hardening | ACTIVE/BLOCKED | 6/8 | P1-06/P1-08 parsial; P2 belum dimulai |
 | P2 — Quality, efficiency, operational robustness | LOCKED | 0/5 | Jangan mulai sebelum P1 selesai |
 | P3 — Polish and documentation | LOCKED | 0/2 | Jangan mulai sebelum P2 selesai |
 
@@ -60,7 +60,7 @@ Source audit: `/home/nihongo/.opencode/plan/apollo-production-audit-roadmap.md`
   - Scope: `Cmd.WaitDelay`, tutup/abaikan pipe saat cancel, process-group kill juga di MCP Close, bounded wait fallback, output timeout best-effort.
   - Accept: `setsid`/background child yang pegang stdout kembali dalam waktu terbatas; tidak ada orphan process group; MCP Close membunuh child; output normal tidak berubah.
   - Test: proses Unix dengan marker/ps (skip OS unsupported), unit test konfigurasi WaitDelay.
-- [~] **APO-P1-06 — MCP safety, output bounds, approval transparency** — output/schema bounds dan process cleanup diperbaiki; approval trust classification dan secret-isolation audit masih blocked.
+- [~] **APO-P1-06 — MCP safety, output bounds, approval transparency** — UTF-8 description/tool caps, schema bounds, process cleanup diperbaiki; approval trust classification dan secret-isolation audit masih blocked.
   - Scope: truncation token-aware + UTF-8 safe; cap jumlah tool/schema/description bytes; approval tampilkan argumen/preview ter-redaksi; klasifikasi server/tool trusted/untrusted dan approval eksplisit untuk side-effect untrusted walau YOLO (atau allowlist config); env minimal untuk stdio server tanpa provider keys; kill process group saat Close; stderr bounded + redacted; list-changed refresh atau dokumentasikan cache TTL.
   - Accept: response 4MB terpotong sesuai limit; approval redacted + wajib untuk untrusted side-effect; env child tanpa provider key; schema/tool count capped; close kill group; UTF-8 invalid fixed.
   - Test: response besar, non-ASCII, schema malformed, process tree, approval capture.
@@ -102,10 +102,11 @@ Source audit: `/home/nihongo/.opencode/plan/apollo-production-audit-roadmap.md`
 
 ## Handoff for next session
 
-- Current active task: **APO-P1-04** (belum dimulai; P1-01/P1-02 committed, P1-03 pending commit).
+- Current active task: **APO-P1-06/P1-08** (parsial; security-operational scope blocked).
 - 2027-01-02: runtime router + atomic TUI adapter/model switch; compaction/subagent/init resolve router; model override map diterima; subagent response membawa usage. Full test, vet, race provider/agent/TUI, dan make install lulus sebelum tambahan regression test terakhir.
 - Full test/vet dan git diff --check lulus kembali setelah regression test terbaru.
-- Full test/vet/race lulus setelah P1-03. Sisa: commit/push P1-03; P1-04 sampai P1-08 belum selesai.
+- 2027-01-02: P1-04 `686c2b9`; P1-05 `e415f02` + `86d4ef0`; P1-07 `86d4ef0`; auxiliary/prompt fixes `ce0ea0a`. Full test/vet/diff check, provider/MCP/tools race, make install lulus.
+- P1-06/P1-08 tidak selesai penuh; jangan klaim DONE atau pindah Active Phase ke P2. Trust classification, approval/secret isolation, dan injection regression tidak dikerjakan.
 - Jangan kerjakan P2/P3 di sesi yang sama dengan P1.
 - Setelah tiap task selesai: update checkbox + tulis commit hash + catatan singkat di bawah ini.
 - Setelah seluruh P1 selesai: ubah status P1 menjadi `DONE`, set `Active Phase: P2`, lalu berhenti.

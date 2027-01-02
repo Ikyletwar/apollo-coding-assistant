@@ -32,6 +32,7 @@ type ServerConfig struct {
 	ConnectTimeoutSec int               `json:"connect_timeout_sec,omitempty"` // initialize/handshake timeout (default 10s)
 	Disabled          bool              `json:"disabled,omitempty"`            // skip server when true
 	MaxDescLen        int               `json:"max_desc_len,omitempty"`        // stripped description cap (default 160)
+	MaxTools          int               `json:"max_tools,omitempty"`           // discovered tool cap (default 128)
 }
 
 func (c ServerConfig) effectiveTimeout() time.Duration {
@@ -56,6 +57,12 @@ func (c ServerConfig) effectiveMaxDesc() int {
 		return c.MaxDescLen
 	}
 	return 160
+}
+func (c ServerConfig) effectiveMaxTools() int {
+	if c.MaxTools > 0 {
+		return c.MaxTools
+	}
+	return 128
 }
 
 // ToolSummary holds token-lean metadata and a stripped parameter schema for an

@@ -760,6 +760,9 @@ func (s *serverSession) listTools(ctx context.Context) ([]ToolSummary, error) {
 			return nil, fmt.Errorf("decode tools/list result: %w", err)
 		}
 		for _, t := range payload.Tools {
+			if len(summaries) >= s.cfg.effectiveMaxTools() {
+				break
+			}
 			tName := strings.TrimSpace(t.Name)
 			if tName == "" {
 				continue
@@ -1227,8 +1230,9 @@ func truncateDescription(desc string, maxChars int) string {
 	if clean == "" {
 		return "MCP tool"
 	}
-	if maxChars <= 3 || len(clean) <= maxChars {
+	if maxChars <= 3 || len([]rune(clean)) <= maxChars {
 		return clean
 	}
-	return clean[:maxChars-3] + "..."
+	runes := []rune(clean)
+	return string(runes[:maxChars-3]) + "..."
 }
