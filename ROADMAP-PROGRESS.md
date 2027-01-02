@@ -52,7 +52,7 @@ Source audit: `/home/nihongo/.opencode/plan/apollo-production-audit-roadmap.md`
   - Scope: child turn lewat context-budget + router (bounded iteration/token cap); return usage; inherit/config thinking + output limit; output kosong jadi error/warning eksplisit; `Mutated` dari hasil tool aktual; pertahankan explore read-only.
   - Accept: usage child terhitung; output besar tidak melewati budget; empty response error eksplisit; explore tidak memicu verification; child cross-provider jalan.
   - Test: fake runner multi-iterasi, budget, empty response, mutation flag, explore, integrasi verification.
-- [ ] **APO-P1-04 — Network timeouts dan retry de-amplification**
+- [x] **APO-P1-04 — Network timeouts dan retry de-amplification** — 2027-01-02; shared HTTP attempt budget (4 default), configurable connect/header/idle/request deadlines, capped retry delay, oversized Retry-After stops retries. Full test/vet, provider/agent race, make install lulus. Commit: lihat `fix: bound provider deadlines and shared retry attempts`.
   - Scope: satu pemilik retry (utamakan HTTP provider; agent hanya recovery stream aman tanpa output dengan total attempt budget bersama); timeout connect/header/idle/run configurable dengan default aman; hormati `Retry-After` dan cap delay; jangan retry non-idempotent setelah partial/unknown; SSE idle watchdog.
   - Accept: 503 persisten maksimal sejumlah configured attempts (bukan 12); response hang batal sesuai timeout; `Retry-After` dihormati; cancellation bersih.
   - Test: httptest hitung attempt/hang body, stream retry agent, race.

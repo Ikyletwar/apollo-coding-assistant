@@ -108,6 +108,9 @@ func doWithRetry(ctx context.Context, client *http.Client, policy RetryPolicy, b
 		if err != nil {
 			return nil, err
 		}
+		if err := takeAttempt(ctx); err != nil {
+			return nil, err
+		}
 		resp, err := client.Do(req)
 		if err == nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			return resp, nil
@@ -129,16 +132,24 @@ func doWithRetry(ctx context.Context, client *http.Client, policy RetryPolicy, b
 			break
 		}
 
-		delay := policy.BaseDelay << attempt
-		if delay > policy.MaxDelay {
-			delay = policy.MaxDelay
+		delay := min(policy.BaseDelay, policy.MaxDelay)
+		for i := 0; i < attempt && delay < policy.MaxDelay; i++ {
+			if delay > policy.MaxDelay/2 {
+				delay = policy.MaxDelay
+			} else {
+				delay *= 2
+			}
 		}
+		delay = min(policy.MaxDelay, delay+time.Duration(rand.Int63n(int64(delay/5+1))))
 		var httpErr *HTTPStatusError
-		if errors.As(lastErr, &httpErr) && httpErr.RetryAfter > 0 && httpErr.RetryAfter <= policy.MaxDelay {
-			delay = httpErr.RetryAfter
+		if errors.As(lastErr, &httpErr) && httpErr.RetryAfter > 0 {
+			// Refuse rather than retry earlier than the server permits.
+			if httpErr.RetryAfter > policy.MaxDelay {
+				break
+			}
+			delay = max(delay, httpErr.RetryAfter)
 		}
-		jitter := time.Duration(rand.Int63n(int64(delay/5 + 1)))
-		timer := time.NewTimer(delay + jitter)
+		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
 			timer.Stop()

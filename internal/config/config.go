@@ -89,9 +89,13 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 // Provider describes a built-in or custom API endpoint. Type is the adapter
 // family (for example, "openai" or "anthropic").
 type Provider struct {
-	Type    string `json:"type,omitempty"`
-	BaseURL string `json:"base_url,omitempty"`
-	APIKey  string `json:"api_key,omitempty"`
+	ConnectTimeoutSec int    `json:"connect_timeout_sec,omitempty"`
+	HeaderTimeoutSec  int    `json:"header_timeout_sec,omitempty"`
+	IdleTimeoutSec    int    `json:"idle_timeout_sec,omitempty"`
+	RequestTimeoutSec int    `json:"request_timeout_sec,omitempty"`
+	Type              string `json:"type,omitempty"`
+	BaseURL           string `json:"base_url,omitempty"`
+	APIKey            string `json:"api_key,omitempty"`
 }
 
 // MCPServer describes a configured MCP server.

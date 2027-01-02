@@ -32,7 +32,7 @@ func NewAnthropicProvider(name, baseURL, apiKey string, client *http.Client) *An
 	}
 	baseURL = strings.TrimRight(baseURL, "/")
 	if client == nil {
-		client = &http.Client{}
+		client = newHTTPClient(config.Provider{})
 	}
 	return &AnthropicProvider{
 		name:    name,

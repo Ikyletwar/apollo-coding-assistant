@@ -43,6 +43,9 @@ func BuildFromConfig(cfg config.Config, providerName string, client *http.Client
 		}
 	}
 
+	if client == nil {
+		client = newHTTPClient(pCfg)
+	}
 	switch family {
 	case "openai":
 		return NewOpenAIProvider(name, pCfg.BaseURL, pCfg.APIKey, client), nil

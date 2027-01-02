@@ -942,6 +942,7 @@ func (a *Agent) Run(ctx context.Context, userPrompt string, onEvent func(Event))
 		var actualUsage *provider.Usage
 		var streamErr error
 
+		streamCtx := provider.WithAttemptBudget(runCtx, provider.DefaultRetryPolicy().MaxRetries+1)
 	streamLoop:
 		for attempt := 0; attempt <= maxStreamRetries; attempt++ {
 			stepText.Reset()
@@ -951,7 +952,7 @@ func (a *Agent) Run(ctx context.Context, userPrompt string, onEvent func(Event))
 			actualUsage = nil
 			streamErr = nil
 
-			stream, err := prov.ChatStream(runCtx, req)
+			stream, err := prov.ChatStream(streamCtx, req)
 			if err != nil {
 				if ctxErr := contextErr(); ctxErr != nil {
 					return finalText.String(), ctxErr

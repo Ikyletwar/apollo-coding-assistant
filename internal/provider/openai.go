@@ -9,6 +9,8 @@ import (
 	"io"
 	"net/http"
 	"strings"
+
+	"github.com/apollo-cli/apollo/internal/config"
 )
 
 // OpenAIProvider implements streaming for OpenAI-compatible APIs
@@ -28,7 +30,7 @@ func NewOpenAIProvider(name, baseURL, apiKey string, client *http.Client) *OpenA
 	}
 	baseURL = strings.TrimRight(baseURL, "/")
 	if client == nil {
-		client = &http.Client{}
+		client = newHTTPClient(config.Provider{})
 	}
 	return &OpenAIProvider{
 		name:    name,
