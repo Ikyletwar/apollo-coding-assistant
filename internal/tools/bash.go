@@ -134,6 +134,7 @@ func (t *BashTool) runBash(ctx context.Context, cmdStr, canonicalDir, relDir str
 	defer cancel()
 
 	cmd := exec.Command("sh", "-c", cmdStr)
+	cmd.WaitDelay = 2 * time.Second
 	cmd.Dir = canonicalDir
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if sanitizeEnv {

@@ -294,6 +294,7 @@ type serverSession struct {
 	generation    int64
 	cmd           *exec.Cmd
 	stdin         io.WriteCloser
+	stdout        io.ReadCloser
 	procDone      chan struct{}
 	procErr       error
 	readDone      chan struct{}
@@ -406,6 +407,7 @@ func (s *serverSession) startAndInitialize(ctx context.Context) error {
 			return fmt.Errorf("stdio transport requires command")
 		}
 		cmd := exec.Command(s.cfg.Command, s.cfg.Args...)
+		cmd.WaitDelay = 2 * time.Second
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		if strings.TrimSpace(s.cfg.Dir) != "" {
 			cmd.Dir = s.cfg.Dir
@@ -440,6 +442,7 @@ func (s *serverSession) startAndInitialize(ctx context.Context) error {
 		gen := s.generation
 		s.cmd = cmd
 		s.stdin = stdin
+		s.stdout = stdout
 		s.procDone = procDone
 		s.readDone = readDone
 		s.mu.Unlock()
@@ -633,9 +636,11 @@ func (s *serverSession) invalidate(gen int64, err error) {
 	s.ready = false
 	s.generation++
 	stdin := s.stdin
+	stdout := s.stdout
 	cmd := s.cmd
 	procDone := s.procDone
 	s.stdin = nil
+	s.stdout = nil
 	s.cmd = nil
 	s.procDone = nil
 	s.readDone = nil
@@ -644,6 +649,9 @@ func (s *serverSession) invalidate(gen int64, err error) {
 
 	if stdin != nil {
 		_ = stdin.Close()
+	}
+	if stdout != nil {
+		_ = stdout.Close()
 	}
 	if cmd != nil {
 		killMCPProcess(cmd)

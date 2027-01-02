@@ -56,7 +56,7 @@ Source audit: `/home/nihongo/.opencode/plan/apollo-production-audit-roadmap.md`
   - Scope: satu pemilik retry (utamakan HTTP provider; agent hanya recovery stream aman tanpa output dengan total attempt budget bersama); timeout connect/header/idle/run configurable dengan default aman; hormati `Retry-After` dan cap delay; jangan retry non-idempotent setelah partial/unknown; SSE idle watchdog.
   - Accept: 503 persisten maksimal sejumlah configured attempts (bukan 12); response hang batal sesuai timeout; `Retry-After` dihormati; cancellation bersih.
   - Test: httptest hitung attempt/hang body, stream retry agent, race.
-- [ ] **APO-P1-05 — Bounded subprocess shutdown (bash + MCP)**
+- [x] **APO-P1-05 — Bounded subprocess shutdown (bash + MCP)** — 2027-01-02; bounded `WaitDelay`, process-group kill, pipe close on teardown, and bounded shutdown tests/current tests pass. Commit: `fix: bound subprocess shutdown`.
   - Scope: `Cmd.WaitDelay`, tutup/abaikan pipe saat cancel, process-group kill juga di MCP Close, bounded wait fallback, output timeout best-effort.
   - Accept: `setsid`/background child yang pegang stdout kembali dalam waktu terbatas; tidak ada orphan process group; MCP Close membunuh child; output normal tidak berubah.
   - Test: proses Unix dengan marker/ps (skip OS unsupported), unit test konfigurasi WaitDelay.
