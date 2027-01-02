@@ -386,3 +386,147 @@ func TestModelPickerScrollsAndFitsTerminal(t *testing.T) {
 		t.Fatalf("first model not visible after Home:\n%s", view)
 	}
 }
+
+func TestModelPickerGroupsProvidersAndSupportsSearch(t *testing.T) {
+	cfg := config.Default()
+	cfg.Providers["alpha"] = config.Provider{Type: "openai", BaseURL: "https://alpha.example/v1"}
+	cfg.Providers["beta"] = config.Provider{Type: "openai", BaseURL: "https://beta.example/v1"}
+	m := NewModel(Options{
+		Config:         cfg,
+		ActiveProvider: "alpha",
+		ActiveModel:    "alpha-one",
+		Models: []ModelOption{
+			{Provider: "beta", Model: "beta-one", Label: "Beta One", ContextWindow: 128_000},
+			{Provider: "alpha", Model: "alpha-one", Label: "Alpha One", ContextWindow: 200_000},
+			{Provider: "beta", Model: "beta-two", Label: "beta-two"},
+		},
+	})
+	sendMsg(m, tea.WindowSizeMsg{Width: 100, Height: 30})
+	sendKey(m, tea.KeyMsg{Type: tea.KeyCtrlP})
+	if m.ActivePicker() != PickerModel {
+		t.Fatalf("expected model picker, got %q", m.ActivePicker())
+	}
+
+	// Models stay grouped under their first-seen provider order while the
+	// cursor still tracks the active model across groups.
+	wantOrder := []string{"beta-one", "beta-two", "alpha-one"}
+	if len(m.pickerItems) != len(wantOrder) {
+		t.Fatalf("picker items = %+v", m.pickerItems)
+	}
+	for i, want := range wantOrder {
+		if m.pickerItems[i].Model != want {
+			t.Fatalf("item %d = %q, want %q (items=%+v)", i, m.pickerItems[i].Model, want, m.pickerItems)
+		}
+	}
+	if m.pickerCursor != 2 {
+		t.Fatalf("expected cursor on active alpha-one (2), got %d", m.pickerCursor)
+	}
+	view := stripTestANSI(m.View())
+	for _, want := range []string{"▾ beta (2)", "▾ alpha (1)", "Alpha One", "200k ctx", "Search:"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("grouped picker missing %q:\n%s", want, view)
+		}
+	}
+
+	// Search matches provider names and shows every model in that group.
+	typeRunes(m, "beta")
+	if m.pickerQuery != "beta" || len(m.pickerItems) != 2 {
+		t.Fatalf("provider search query=%q items=%+v", m.pickerQuery, m.pickerItems)
+	}
+	if m.pickerItems[0].Model != "beta-one" || m.pickerItems[1].Model != "beta-two" {
+		t.Fatalf("provider search items = %+v", m.pickerItems)
+	}
+	view = stripTestANSI(m.View())
+	if !strings.Contains(view, "▾ beta (2)") || strings.Contains(view, "▾ alpha") || strings.Contains(view, "Alpha One") {
+		t.Fatalf("provider search leaked non-matching models:\n%s", view)
+	}
+
+	// Ctrl+U clears the filter and restores the active model cursor.
+	sendKey(m, tea.KeyMsg{Type: tea.KeyCtrlU})
+	if m.pickerQuery != "" || len(m.pickerItems) != 3 || m.pickerCursor != 2 {
+		t.Fatalf("after clear query=%q cursor=%d items=%+v", m.pickerQuery, m.pickerCursor, m.pickerItems)
+	}
+
+	// Multi-term search narrows across provider + model, and Enter selects the
+	// filtered result from its own provider.
+	typeRunes(m, "beta two")
+	if len(m.pickerItems) != 1 || m.pickerItems[0].Model != "beta-two" {
+		t.Fatalf("multi-term search items=%+v", m.pickerItems)
+	}
+	sendKey(m, tea.KeyMsg{Type: tea.KeyEnter})
+	if m.ActivePicker() != PickerNone || m.ActiveModelName() != "beta-two" {
+		t.Fatalf("expected beta-two selected and picker closed, model=%q picker=%q", m.ActiveModelName(), m.ActivePicker())
+	}
+
+	// Esc clears a non-empty query before closing the picker.
+	sendKey(m, tea.KeyMsg{Type: tea.KeyCtrlP})
+	typeRunes(m, "alpha")
+	if len(m.pickerItems) != 1 || m.pickerItems[0].Model != "alpha-one" {
+		t.Fatalf("model search items=%+v", m.pickerItems)
+	}
+	sendKey(m, tea.KeyMsg{Type: tea.KeyEsc})
+	if m.ActivePicker() != PickerModel || m.pickerQuery != "" || len(m.pickerItems) != 3 {
+		t.Fatalf("first Esc should clear search: picker=%q query=%q items=%+v", m.ActivePicker(), m.pickerQuery, m.pickerItems)
+	}
+	if m.pickerCursor != 1 {
+		t.Fatalf("expected cursor restored to active beta-two (1), got %d", m.pickerCursor)
+	}
+
+	// A query with no matches shows an empty state and Enter is harmless.
+	typeRunes(m, "does-not-exist")
+	if len(m.pickerItems) != 0 {
+		t.Fatalf("expected no matches, got %+v", m.pickerItems)
+	}
+	view = stripTestANSI(m.View())
+	if !strings.Contains(view, "Select Model (0/0)") || !strings.Contains(view, "No models match") {
+		t.Fatalf("missing empty search state:\n%s", view)
+	}
+	sendKey(m, tea.KeyMsg{Type: tea.KeyEnter})
+	if m.ActivePicker() != PickerModel || m.ActiveModelName() != "beta-two" {
+		t.Fatalf("Enter on empty search changed state: picker=%q model=%q", m.ActivePicker(), m.ActiveModelName())
+	}
+	sendKey(m, tea.KeyMsg{Type: tea.KeyEsc})
+	sendKey(m, tea.KeyMsg{Type: tea.KeyEsc})
+	if m.ActivePicker() != PickerNone {
+		t.Fatalf("second Esc should close picker, got %q", m.ActivePicker())
+	}
+}
+
+func TestModelPickerSearchSurvivesCatalogRefresh(t *testing.T) {
+	m := NewModel(Options{
+		ActiveProvider: "p",
+		ActiveModel:    "alpha",
+		Models: []ModelOption{
+			{Provider: "p", Model: "alpha", Label: "alpha", ContextWindow: 64_000},
+			{Provider: "p", Model: "beta", Label: "beta", ContextWindow: 64_000},
+		},
+	})
+	sendMsg(m, tea.WindowSizeMsg{Width: 100, Height: 30})
+	sendKey(m, tea.KeyMsg{Type: tea.KeyCtrlP})
+	typeRunes(m, "alpha")
+	if len(m.pickerItems) != 1 || m.pickerQuery != "alpha" {
+		t.Fatalf("setup query=%q items=%+v", m.pickerQuery, m.pickerItems)
+	}
+
+	sendMsg(m, ModelsRefreshedMsg{
+		Models: []ModelOption{
+			{Provider: "p", Model: "alpha", Label: "alpha", ContextWindow: 128_000},
+			{Provider: "p", Model: "alpha-next", Label: "alpha-next", ContextWindow: 128_000},
+			{Provider: "p", Model: "gamma", Label: "gamma", ContextWindow: 128_000},
+		},
+		ContextWindows: map[string]int{"alpha": 128_000, "alpha-next": 128_000, "gamma": 128_000},
+	})
+	if m.ActivePicker() != PickerModel || m.pickerQuery != "alpha" {
+		t.Fatalf("refresh lost search state: picker=%q query=%q", m.ActivePicker(), m.pickerQuery)
+	}
+	if len(m.pickerItems) != 2 || m.pickerItems[0].Model != "alpha" || m.pickerItems[1].Model != "alpha-next" {
+		t.Fatalf("refresh did not preserve search filter: %+v", m.pickerItems)
+	}
+	if m.pickerCursor != 0 || m.pickerItems[m.pickerCursor].Model != "alpha" {
+		t.Fatalf("refresh did not preserve selected model: cursor=%d items=%+v", m.pickerCursor, m.pickerItems)
+	}
+	view := stripTestANSI(m.View())
+	if strings.Contains(view, "gamma") || !strings.Contains(view, "128k ctx") {
+		t.Fatalf("refresh view mismatch:\n%s", view)
+	}
+}

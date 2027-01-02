@@ -407,8 +407,10 @@ func TestModelPickerProviderSwitchIsAtomic(t *testing.T) {
 	})
 	sendMsg(m, tea.WindowSizeMsg{Width: 100, Height: 30})
 
-	// Selecting a model from an unknown provider fails atomically.
+	// The picker groups models by provider: custom (model-a, model-c) then
+	// ghost (model-b). Selecting a model from an unknown provider fails atomically.
 	sendKey(m, tea.KeyMsg{Type: tea.KeyCtrlP})
+	sendKey(m, tea.KeyMsg{Type: tea.KeyDown})
 	sendKey(m, tea.KeyMsg{Type: tea.KeyDown})
 	sendKey(m, tea.KeyMsg{Type: tea.KeyEnter})
 	if m.ActiveModelName() != "model-a" {
@@ -420,7 +422,6 @@ func TestModelPickerProviderSwitchIsAtomic(t *testing.T) {
 
 	// Selecting another model from the configured provider succeeds.
 	sendKey(m, tea.KeyMsg{Type: tea.KeyCtrlP})
-	sendKey(m, tea.KeyMsg{Type: tea.KeyDown})
 	sendKey(m, tea.KeyMsg{Type: tea.KeyDown})
 	sendKey(m, tea.KeyMsg{Type: tea.KeyEnter})
 	if m.ActiveModelName() != "model-c" {

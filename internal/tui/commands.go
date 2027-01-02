@@ -166,41 +166,93 @@ func cmdMode(m *Model, rest string) SlashActionOutcome {
 }
 
 func modelPickerItems(m *Model) []PickerItem {
-	var items []PickerItem
+	if m == nil {
+		return nil
+	}
+	type providerGroup struct {
+		items []PickerItem
+	}
+	var groups []*providerGroup
+	byProvider := make(map[string]*providerGroup)
+	seen := make(map[string]bool)
 	for i, opt := range m.opts.Models {
+		key := opt.Provider + "\x00" + opt.Model
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
 		lbl := opt.Label
 		if lbl == "" {
 			lbl = opt.Model
 		}
-		detail := opt.Provider
+		// The provider is rendered as a group heading, so keep row metadata
+		// focused on the model identifier and context window.
+		var detailParts []string
 		if opt.Model != "" && lbl != opt.Model {
-			detail = opt.Provider + " • " + opt.Model
+			detailParts = append(detailParts, opt.Model)
 		}
 		ctx := opt.ContextWindow
-		if ctx <= 0 && m != nil {
+		if ctx <= 0 {
 			ctx = m.opts.Config.EffectiveContextWindow(opt.Model, 0)
 		}
-		if ctx > 0 && strings.TrimSpace(detail) != "" {
-			detail += " • " + FormatTokenCount(ctx) + " ctx"
+		if ctx > 0 {
+			detailParts = append(detailParts, FormatTokenCount(ctx)+" ctx")
 		}
-		items = append(items, PickerItem{
+		providerName := strings.TrimSpace(opt.Provider)
+		group := byProvider[providerName]
+		if group == nil {
+			group = &providerGroup{}
+			byProvider[providerName] = group
+			groups = append(groups, group)
+		}
+		group.items = append(group.items, PickerItem{
 			ID:       fmt.Sprintf("m-%d", i),
 			Label:    lbl,
-			Detail:   detail,
+			Detail:   strings.Join(detailParts, " • "),
 			Provider: opt.Provider,
 			Model:    opt.Model,
 		})
+	}
+	var items []PickerItem
+	for _, group := range groups {
+		items = append(items, group.items...)
 	}
 	if len(items) == 0 && m.activeModel != "" {
 		items = append(items, PickerItem{
 			ID:       "m-cur",
 			Label:    m.activeModel,
-			Detail:   m.activeProvider,
 			Provider: m.activeProvider,
 			Model:    m.activeModel,
 		})
 	}
 	return items
+}
+
+// filterModelPickerItems narrows the grouped model list by matching every
+// whitespace-separated query term against provider, model ID, label, and row
+// metadata. Provider-only queries keep every model in that provider group.
+func filterModelPickerItems(items []PickerItem, query string) []PickerItem {
+	terms := strings.Fields(strings.ToLower(strings.TrimSpace(query)))
+	if len(terms) == 0 {
+		return items
+	}
+	filtered := make([]PickerItem, 0, len(items))
+	for _, item := range items {
+		haystack := strings.ToLower(strings.Join([]string{
+			item.Provider, item.Model, item.Label, item.Detail,
+		}, " "))
+		matched := true
+		for _, term := range terms {
+			if !strings.Contains(haystack, term) {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			filtered = append(filtered, item)
+		}
+	}
+	return filtered
 }
 
 func isModelRefreshArg(arg string) bool {

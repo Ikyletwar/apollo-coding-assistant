@@ -118,6 +118,7 @@ type Model struct {
 	pickerKind   PickerKind
 	pickerItems  []PickerItem
 	pickerCursor int
+	pickerQuery  string
 	pendingAdmin bool
 
 	sessionDeleteID    string
@@ -785,6 +786,34 @@ func (m *Model) handlePickerKey(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if key.String() == "ctrl+r" || key.Type == tea.KeyCtrlR {
 			return m, m.refreshModelsCmd(true)
 		}
+		switch {
+		case key.Type == tea.KeyEsc || key.String() == "esc":
+			if m.pickerQuery != "" {
+				m.setModelPickerQuery("")
+				return m, nil
+			}
+			m.closeActivePicker(false)
+			return m, nil
+		case key.Type == tea.KeyBackspace || key.String() == "backspace":
+			if m.pickerQuery != "" {
+				runes := []rune(m.pickerQuery)
+				m.setModelPickerQuery(string(runes[:len(runes)-1]))
+			}
+			return m, nil
+		case key.Type == tea.KeyCtrlU || key.String() == "ctrl+u":
+			if m.pickerQuery != "" {
+				m.setModelPickerQuery("")
+			}
+			return m, nil
+		case key.Type == tea.KeySpace:
+			m.setModelPickerQuery(m.pickerQuery + " ")
+			return m, nil
+		case key.Type == tea.KeyRunes && !key.Alt:
+			if len(key.Runes) > 0 {
+				m.setModelPickerQuery(m.pickerQuery + string(key.Runes))
+			}
+			return m, nil
+		}
 	}
 	if m.pickerKind == PickerSessions {
 		switch key.String() {
@@ -856,6 +885,7 @@ func (m *Model) openPicker(kind PickerKind, items []PickerItem, pendingAdmin boo
 	m.pickerKind = kind
 	m.pickerItems = items
 	m.pickerCursor = 0
+	m.pickerQuery = ""
 	m.pendingAdmin = pendingAdmin
 	m.sessionDeleteID = ""
 	m.sessionDeleteLabel = ""
@@ -934,6 +964,7 @@ func (m *Model) closeActivePicker(approved bool) {
 	m.pickerKind = PickerNone
 	m.pickerItems = nil
 	m.pickerCursor = 0
+	m.pickerQuery = ""
 	m.pendingAdmin = false
 	m.sessionDeleteID = ""
 	m.sessionDeleteLabel = ""
@@ -1039,6 +1070,7 @@ func (m *Model) clearPendingApprovals() {
 		m.pickerKind = PickerNone
 		m.pickerItems = nil
 		m.pickerCursor = 0
+		m.pickerQuery = ""
 		m.pendingAdmin = false
 	}
 	if hadPending || wasApprovalPicker {
@@ -1049,14 +1081,44 @@ func (m *Model) clearPendingApprovals() {
 func (m *Model) openModelPicker() tea.Cmd {
 	items := modelPickerItems(m)
 	m.openPicker(PickerModel, items, false)
-	for i, item := range items {
-		if item.Model == m.activeModel &&
-			(item.Provider == "" || m.activeProvider == "" || item.Provider == m.activeProvider) {
-			m.pickerCursor = i
-			break
-		}
+	if idx := findModelPickerIndex(items, m.activeProvider, m.activeModel); idx >= 0 {
+		m.pickerCursor = idx
 	}
 	return m.maybeRefreshModelsCmd()
+}
+
+// findModelPickerIndex returns the row index for a provider/model pair, or -1
+// when it is not present in the current (possibly filtered) picker list.
+func findModelPickerIndex(items []PickerItem, providerName, model string) int {
+	for i, item := range items {
+		if item.Model != model {
+			continue
+		}
+		if item.Provider == providerName || providerName == "" || item.Provider == "" {
+			return i
+		}
+	}
+	return -1
+}
+
+// refreshModelPickerItems re-applies the active search filter over the current
+// catalog and restores the cursor to the preferred item when it still matches.
+func (m *Model) refreshModelPickerItems(preferredProvider, preferredModel string) {
+	items := filterModelPickerItems(modelPickerItems(m), m.pickerQuery)
+	m.pickerItems = items
+	m.pickerCursor = 0
+	if idx := findModelPickerIndex(items, preferredProvider, preferredModel); idx >= 0 {
+		m.pickerCursor = idx
+	}
+}
+
+func (m *Model) setModelPickerQuery(query string) {
+	m.pickerQuery = query
+	providerName, model := "", ""
+	if strings.TrimSpace(query) == "" {
+		providerName, model = m.activeProvider, m.activeModel
+	}
+	m.refreshModelPickerItems(providerName, model)
 }
 
 func (m *Model) maybeRefreshModelsCmd() tea.Cmd {
@@ -1211,15 +1273,7 @@ func (m *Model) updateModelCatalog(models []ModelOption) (added, removed []strin
 				selectedProvider, selectedModel = prevProvider, prevModel
 			}
 		}
-		items := modelPickerItems(m)
-		m.openPicker(PickerModel, items, false)
-		for i, item := range items {
-			if item.Model == selectedModel &&
-				(item.Provider == selectedProvider || selectedProvider == "" || item.Provider == "") {
-				m.pickerCursor = i
-				break
-			}
-		}
+		m.refreshModelPickerItems(selectedProvider, selectedModel)
 	}
 	return added, removed, activeNotice, activeNoticeIsError
 }
@@ -1261,6 +1315,7 @@ func (m *Model) applyPickerSelection(item PickerItem) {
 	m.pickerKind = PickerNone
 	m.pickerItems = nil
 	m.pickerCursor = 0
+	m.pickerQuery = ""
 	m.pendingAdmin = false
 
 	switch kind {
@@ -2546,11 +2601,14 @@ func (m *Model) renderAutocompleteBox() string {
 }
 
 // pickerLayout computes the number of picker rows and optional chrome that fit
-// in the terminal while keeping the header and status bar visible.
+// within the current terminal height.
 func (m *Model) pickerLayout() (pageSize int, showBlank, showFooter bool) {
 	showBlank = m.height >= 10
 	showFooter = m.height >= 13
 	chrome := 4 + 1 // border (2) + vertical padding (2) + heading
+	if m.pickerKind == PickerModel {
+		chrome++ // search input line
+	}
 	if showBlank {
 		chrome++
 	}
@@ -2569,6 +2627,51 @@ func (m *Model) pickerPageSize() int {
 	return rows
 }
 
+type pickerDisplayRow struct {
+	header    bool
+	label     string
+	detail    string
+	itemIndex int
+}
+
+// pickerModelRows interleaves non-selectable provider headings between grouped
+// model rows so the picker stays visually structured while the cursor remains
+// an index into the selectable item list.
+func pickerModelRows(items []PickerItem) []pickerDisplayRow {
+	rows := make([]pickerDisplayRow, 0, len(items)+4)
+	for i := 0; i < len(items); {
+		providerName := strings.TrimSpace(items[i].Provider)
+		if providerName == "" {
+			providerName = "default"
+		}
+		j := i + 1
+		for j < len(items) && strings.TrimSpace(items[j].Provider) == strings.TrimSpace(items[i].Provider) {
+			j++
+		}
+		rows = append(rows, pickerDisplayRow{
+			header: true,
+			label:  fmt.Sprintf("▾ %s (%d)", providerName, j-i),
+		})
+		for k := i; k < j; k++ {
+			rows = append(rows, pickerDisplayRow{
+				label:     items[k].Label,
+				detail:    items[k].Detail,
+				itemIndex: k,
+			})
+		}
+		i = j
+	}
+	return rows
+}
+
+func (m *Model) renderModelPickerSearch(width int) string {
+	if m.pickerQuery == "" {
+		return m.styles.ModalHint.Render(truncateText("Search: type to filter models or providers", width))
+	}
+	line := truncateText("Search: "+m.pickerQuery+"▏", width)
+	return m.styles.PickerRow.Render(line)
+}
+
 func (m *Model) renderPickerModal() string {
 	total := len(m.pickerItems)
 	cursor := m.pickerCursor
@@ -2580,8 +2683,31 @@ func (m *Model) renderPickerModal() string {
 	}
 
 	pageSize, showBlank, showFooter := m.pickerLayout()
+	isModel := m.pickerKind == PickerModel
 	start, end := 0, total
-	if total > pageSize {
+	var modelRows []pickerDisplayRow
+	modelRowStart, modelRowEnd := 0, 0
+	if isModel {
+		modelRows = pickerModelRows(m.pickerItems)
+		modelRowEnd = len(modelRows)
+		cursorRow := 0
+		for i, row := range modelRows {
+			if !row.header && row.itemIndex == cursor {
+				cursorRow = i
+				break
+			}
+		}
+		if len(modelRows) > pageSize {
+			modelRowStart = cursorRow - pageSize/2
+			if modelRowStart < 0 {
+				modelRowStart = 0
+			}
+			if modelRowStart+pageSize > len(modelRows) {
+				modelRowStart = len(modelRows) - pageSize
+			}
+			modelRowEnd = modelRowStart + pageSize
+		}
+	} else if total > pageSize {
 		start = cursor - pageSize/2
 		if start < 0 {
 			start = 0
@@ -2603,11 +2729,19 @@ func (m *Model) renderPickerModal() string {
 		heading = "Select Permission Mode"
 		hint = "↑↓ move  ·  Enter apply  ·  Esc cancel"
 	case PickerModel:
-		heading = fmt.Sprintf("Select Model (%d/%d)", cursor+1, total)
+		if total == 0 {
+			heading = "Select Model (0/0)"
+		} else {
+			heading = fmt.Sprintf("Select Model (%d/%d)", cursor+1, total)
+		}
 		if m.refreshingModels {
 			heading += " · refreshing…"
 		}
-		hint = "↑↓ move  ·  Enter apply  ·  Ctrl+R refresh  ·  Esc cancel"
+		if m.pickerQuery != "" {
+			hint = "Type to search  ·  ↑↓ move  ·  Enter apply  ·  Ctrl+R refresh  ·  Esc clear"
+		} else {
+			hint = "Type to search models or providers  ·  ↑↓ move  ·  Enter apply  ·  Ctrl+R refresh  ·  Esc cancel"
+		}
 	case PickerThinking:
 		heading = "Select Thinking Level"
 		hint = "↑↓ move  ·  Enter apply  ·  Esc cancel"
@@ -2624,7 +2758,21 @@ func (m *Model) renderPickerModal() string {
 		heading = "Permission Required"
 		hint = "↑↓ choose  ·  y approve  ·  n / Esc deny"
 	}
-	if start > 0 || end < total {
+	if isModel {
+		firstItem, lastItem := -1, -1
+		for _, row := range modelRows[modelRowStart:modelRowEnd] {
+			if row.header {
+				continue
+			}
+			if firstItem < 0 {
+				firstItem = row.itemIndex
+			}
+			lastItem = row.itemIndex
+		}
+		if firstItem >= 0 && (firstItem > 0 || lastItem < total-1) {
+			heading = fmt.Sprintf("%s  [%d–%d/%d]", heading, firstItem+1, lastItem+1, total)
+		}
+	} else if start > 0 || end < total {
 		if total > 0 {
 			heading = fmt.Sprintf("%s  [%d–%d/%d]", heading, start+1, end, total)
 		}
@@ -2644,32 +2792,74 @@ func (m *Model) renderPickerModal() string {
 
 	var b strings.Builder
 	b.WriteString(headingStyle.Render(truncateText(heading, innerW)))
+	if isModel {
+		b.WriteByte('\n')
+		b.WriteString(m.renderModelPickerSearch(innerW))
+	}
 	if showBlank {
 		b.WriteString("\n\n")
 	} else {
 		b.WriteString("\n")
 	}
-	for i := start; i < end; i++ {
-		it := m.pickerItems[i]
-		rowCursor := "  "
-		if i == cursor {
-			rowCursor = "› "
-		}
-		line := rowCursor + it.Label
-		if it.Detail != "" {
-			line += " — " + it.Detail
-		}
-		line = truncateText(line, innerW)
-		if i == cursor {
-			if pad := innerW - lipgloss.Width(line); pad > 0 {
-				line += strings.Repeat(" ", pad)
+	if isModel {
+		if len(modelRows) == 0 {
+			empty := "No models available."
+			if strings.TrimSpace(m.pickerQuery) != "" {
+				empty = fmt.Sprintf("No models match %q.", m.pickerQuery)
 			}
-			b.WriteString(m.styles.PickerSelect.Render(line))
+			b.WriteString(m.styles.ModalHint.Render(truncateText(empty, innerW)))
 		} else {
-			b.WriteString(m.styles.PickerRow.Render(line))
+			for ri := modelRowStart; ri < modelRowEnd; ri++ {
+				row := modelRows[ri]
+				if row.header {
+					b.WriteString(m.styles.PickerGroup.Render(truncateText(row.label, innerW)))
+				} else {
+					rowCursor := "  "
+					if row.itemIndex == cursor {
+						rowCursor = "› "
+					}
+					line := rowCursor + row.label
+					if row.detail != "" {
+						line += " — " + row.detail
+					}
+					line = truncateText(line, innerW)
+					if row.itemIndex == cursor {
+						if pad := innerW - lipgloss.Width(line); pad > 0 {
+							line += strings.Repeat(" ", pad)
+						}
+						b.WriteString(m.styles.PickerSelect.Render(line))
+					} else {
+						b.WriteString(m.styles.PickerRow.Render(line))
+					}
+				}
+				if ri < modelRowEnd-1 {
+					b.WriteByte('\n')
+				}
+			}
 		}
-		if i < end-1 {
-			b.WriteByte('\n')
+	} else {
+		for i := start; i < end; i++ {
+			it := m.pickerItems[i]
+			rowCursor := "  "
+			if i == cursor {
+				rowCursor = "› "
+			}
+			line := rowCursor + it.Label
+			if it.Detail != "" {
+				line += " — " + it.Detail
+			}
+			line = truncateText(line, innerW)
+			if i == cursor {
+				if pad := innerW - lipgloss.Width(line); pad > 0 {
+					line += strings.Repeat(" ", pad)
+				}
+				b.WriteString(m.styles.PickerSelect.Render(line))
+			} else {
+				b.WriteString(m.styles.PickerRow.Render(line))
+			}
+			if i < end-1 {
+				b.WriteByte('\n')
+			}
 		}
 	}
 	if m.pickerKind == PickerApproval && len(m.approvalQueue) > 0 {

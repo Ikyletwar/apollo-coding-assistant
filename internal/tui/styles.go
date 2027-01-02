@@ -98,6 +98,7 @@ type Styles struct {
 	ModalHint    lipgloss.Style
 	PickerRow    lipgloss.Style
 	PickerSelect lipgloss.Style
+	PickerGroup  lipgloss.Style
 }
 
 // DefaultStyles builds the visual palette for Apollo's alternate-screen TUI.
@@ -268,6 +269,9 @@ func DefaultStyles() Styles {
 			Bold(true).
 			Foreground(lipgloss.Color("232")).
 			Background(colAccent),
+		PickerGroup: lipgloss.NewStyle().
+			Bold(true).
+			Foreground(colCyan),
 	}
 }
 
