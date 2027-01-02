@@ -1,5 +1,7 @@
 # EXPANSION PLAN v1.1: `apollo` — Self-Hosting Dynamic Plugins & Test-Gated Self-Rebuild (Fase 11 & 12)
 
+> **Status historis/rencana:** Fase 11–12 **belum diimplementasikan**. Dokumen ini adalah rencana ekspansi v1.1 yang belum dieksekusi; jangan menganggap fitur-fitur di bawah sudah ada. Perilaku aktual saat ini didokumentasikan di `README.md`, `ARCHITECTURE.md`, dan `ROADMAP-PROGRESS.md` (hardening P0–P2 selesai; P3 polish/dokumentasi). Catatan: flag `--session <id>` dan `tools.Registry` dengan `sync.RWMutex` sudah tersedia lebih awal dari rencana ini.
+
 Dokumen ini adalah rencana ekspansi **v1.1** untuk `apollo` setelah **FASE 1 – FASE 10** (v1.0) selesai, teruji stabil, dan terinstal di `~/.local/bin/apollo`.
 Ekspansi ini dirancang agar dapat dieksekusi langsung menggunakan **`apollo` itu sendiri (*self-hosting / bootstrapping*)** di dalam direktori `/home/nihongo/Dokumen/Apollo`.
 

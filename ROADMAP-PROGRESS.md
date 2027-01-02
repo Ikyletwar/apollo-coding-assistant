@@ -93,7 +93,7 @@ Source audit: `/home/nihongo/.opencode/plan/apollo-production-audit-roadmap.md`
 
 ## Active Phase: P3 — Polish and documentation
 
-- [ ] **APO-P3-01 — Documentation/claims reconciliation**
+- [~] **APO-P3-01 — Documentation/claims reconciliation**
   - Update `ARCHITECTURE.md`, `BUILD_PROGRESS.md`, `README.md`, `Plan*.md` agar sesuai perilaku aktual: MCP, shell policy, read-dedup, undo scope, verification semantics, retry/timeout config, test commands; hapus/tandai catatan lama sebagai historis.
   - Accept: tidak ada klaim kontradiktif; docs cocok dengan kode/test.
 - [ ] **APO-P3-02 — Minor correctness/polish backlog**

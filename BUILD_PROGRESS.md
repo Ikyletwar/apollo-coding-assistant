@@ -1,44 +1,40 @@
 # Build Progress — Apollo
 
-Status berdasarkan audit kode saat ini (2026-12-29). Seluruh paket lolos `CGO_ENABLED=0 go build ./...`, `go vet ./...`, `CGO_ENABLED=0 go test -count=1 ./...`, dan `go test -race -count=1 ./internal/agent/ ./internal/tui/` (race bersih). Binary `apollo` v1.0.0 terpasang di `~/.local/bin/apollo`.
+Status aktual: **v1.0 (Fase 1–10) selesai**, hardening produksi **P0–P2 selesai**, dan polish **P3** sedang ditutup (lihat `ROADMAP-PROGRESS.md` untuk checklist, commit hash, dan handoff). Semua verifikasi standar: `CGO_ENABLED=0 go build ./...`, `go vet ./...`, `CGO_ENABLED=0 go test -count=1 ./...`, dan race test package terdampak lulus. Binary `apollo` terpasang via `make install` ke `~/.local/bin/apollo`.
 
-- **Fase 1 (`internal/config`, `internal/db`, `cmd/apollo`) — DONE.** Config `0600` + ekspansi env di memori, `compact_model`, `subagent_model`, provider/thinking profile, serta SQLite (`sessions`, `messages`, `pins`, `file_snapshots`) dengan unit test.
-- **Fase 2 (`internal/prompt`) — DONE.** Instruksi global/proyek (`AGENT.md`/`CLAUDE.md`/`CRUSH.md`), `CacheablePrefix` & `DynamicSuffix` (`/pin`), progressive disclosure `SKILL.md`, `ScanProject`, dan `GenerateInit` dengan `InitCompleter` + unit test. Implementasi konkret `InitCompleter` untuk `/init` ada di `internal/tui/commands.go`.
-- **Fase 3 (`internal/provider`) — DONE.** Adapter streaming OpenAI (`/chat/completions` & `/responses`) dan Anthropic (`/messages`, extended thinking, prompt caching), normalisasi thinking lintas vendor, auto-detect/override thinking, `HybridTokenCounter`, retry backoff, `BuildFromConfig`, dan unit test. One-shot completion memakai `ChatStream` yang dikumpulkan.
-- **Fase 4 (`internal/tools`) — DONE.** `read_file`, `write_file`, `edit_file` (exact single-match + unified diff + atomic write + per-file mutex + snapshot), `grep`/`glob` (`rg` + fallback Go, `.gitignore`), `load_skill`, `Boundary`, `Registry` (`sync.RWMutex`), fondasi 4-mode permission, snapshot per-turn, dan unit test.
-- **Fase 5 (`internal/tools/bash.go`) — DONE.** `bash` dengan process group (`Setpgid`), timeout default 30s/maks 120s, head+tail truncation >300 baris, guardrail 4 mode, blokir perintah fatal, dan unit test.
-- **Fase 6 (`internal/mcp`, `internal/tools/task.go`) — DONE (paket).** MCP client lazy stdio & HTTP + `StripSchema` + unit test; `task` sub-agent (`MaxDepth = 1`, anti-rekursi, maks 10 iterasi, `explore`/`worker`, eksekusi tool paralel, `subagent_model`) + unit test. Runner konkret `providerSubagentRunner` kini diinjeksi oleh `cmd/apollo`. Catatan: MCP client belum dibungkus sebagai tool `mcp` di `tools.Registry` dan belum dipanggil agent.
-- **Fase 7 (`internal/agent`) — DONE.** Agentic loop, eksekusi tool paralel, `PromptQueue` + injeksi antar-turn, pembatalan `context.WithCancel`, prune output tool lama (`>= 6` giliran), compaction 5 bagian (pertahankan 2 giliran terakhir + `/pin`, auto-compact 80%), penyimpanan pesan ke `Store`, dan unit test. Completer compaction provider-backed kini diinjeksi oleh `cmd/apollo` (fallback 5 bagian tetap ada).
-- **Fase 8 (`internal/tui`) — DONE.** TUI lengkap: `Model`/`View`/shortcut/picker/queue, runner `tui.Run`, pengiriman event via `program.Send`, approval tool via `MakeApprovalFunc`, konfirmasi Admin, `Alt+T`/`/think`, pergantian model/provider atomik, `[Queued]` promote, follow-up run, ID blok monoton unik.
-- **Fase 9 (`internal/tui` slash commands) — DONE.** `NewDefaultSlashHandler()` menangani `/mode`, `/model`, `/think`, `/compact`, `/usage`, `/undo`, `/pin`, `/init`, `/skills`, `/setup`, `/sessions`, `/new` & `/clear`, `/export`, `/help`, lengkap dengan sesi SQLite, snapshot rollback, pin sync, dan usage per model.
-- **Fase 10 (`cmd/apollo`) — DONE.** Entrypoint CLI lengkap: flag `-p` (headless one-shot), `--continue` (sesi SQLite terbaru), `--session <id>` (sesi spesifik), `--version`, `--help`, positional prompt, dan pembacaan stdin pipa sebagai konteks tambahan. Wiring: `config.LoadFile` (`~/.config/apollo/config.json`), `sessions.db` mode `0600`, `provider.BuildFromConfig` (auto-pilih provider/model tunggal), `tools.NewDefaultPhase6Registry` + `providerSubagentRunner`, `prompt.DiscoverSkills`/`prompt.Build`, `agent.ContextManager` + `providerCompactionCompleter`, load/restore riwayat + pin SQLite, `tui.NewModel` + `tui.LoadSession` + `tui.Run`, serta `cliApprovalFunc` (`/dev/tty`, deny aman non-interaktif) dan penanganan sinyal. Binary terpasang via `make install` ke `~/.local/bin/apollo` (v1.0.0, terverifikasi `apollo --version`).
-- **Perbaikan UX TUI (2026-12-29) — DONE.** Memperbaiki konflik `tea.KeyCtrlM` yang identik dengan `tea.KeyEnter` (Enter sebelumnya membuka model picker sehingga `/mode`, `/model`, dan pengiriman chat tidak berjalan); shortcut picker model dipindah ke `Ctrl+P`. Autocomplete slash command exact-match kini dieksekusi langsung oleh Enter, textarea hanya menampilkan satu penanda `› ` pada baris pertama (bukan di setiap baris), dan picker model dapat di-scroll dengan jendela baris yang muat di terminal, kursor awal pada model aktif, serta dukungan PgUp/PgDown/Home/End. `buildModelOptions` kini mengurutkan semua model alfabetis. Test regresi ditambahkan di `internal/tui/input_test.go` dan `cmd/apollo/main_test.go`; binary `~/.local/bin/apollo` sudah di-install ulang.
-- **Perbaikan UX TUI lanjutan (2026-12-29) — DONE.** Menghapus `glamour.WithAutoStyle()` (query OSC 11 yang menyebabkan respons terminal `]11;rgb:...` masuk ke prompt dan memblokir `Ctrl+C`) dan menggantinya dengan `WithStandardStyle("dark")`; menambah indikator loading ber-spinner + elapsed time saat menunggu model; blok thinking running/complete bisa di-expand/collapse via `Ctrl+O` dengan hint; label assistant memakai nama model aktif; prompt box tetap ringkas 3 baris dengan viewport chat mengisi ruang vertikal; status bar penuh selebar terminal; `/think` membuka picker thinking interaktif hasil auto-detect level model aktif (plus validasi `/think <level>` dan siklus `Alt+T` sesuai level tersedia). Test regresi ditambahkan di `internal/tui/input_test.go`; binary `~/.local/bin/apollo` di-install ulang.
-- **Fase 11–12 (`Plan_v1.1.md`) — BELUM.** Belum ada dynamic plugin, lifecycle hook, Markdown custom command, `/reload`, `self_source_dir`, atau `/rebuild`. Satu komponen yang sudah ada: `tools.Registry` sudah memakai `sync.RWMutex`.
+## Status Fase Saat Ini
 
-## File per Fase
+- **Fase 1–10 (v1.0) — DONE (historis, dipertahankan).** Fondasi config/SQLite, prompt hierarchy + skills, dual provider streaming, core file/search tools, bash PGID, MCP client + sub-agent, agent loop/compaction, TUI, slash commands, dan CLI/headless sudah lengkap dan teruji.
+- **P0 — Production safety/correctness blockers — DONE (6/6).** Detail dan commit ada di `ROADMAP-PROGRESS.md`.
+- **P1 — Production hardening — DONE (8/8).** Dynamic model router, shared usage/budget ledger, subagent bounds/mutation, timeout/retry de-amplification, bounded subprocess shutdown (bash + MCP), MCP safety/caps/approval transparency, provider wire compatibility/usage, prompt trust/caps/secret isolation.
+- **P2 — Quality, efficiency, operational robustness — DONE (5/5).** Session-lifetime read dedup, canonical parallel conflict keys, atomic/locked undo with rollback and scope notice, prompt/compaction efficiency + benchmarks (`BENCHMARKS.md`), structured diagnostics + redacted debug log + provider error classes.
+- **P3 — Polish and documentation — ACTIVE.** APO-P3-01 reconciles docs with actual code/tests; APO-P3-02 closes minor truncation/UTF-8, dedup message, permission, and fuzz-test backlog.
+- **Fase 11–12 (`Plan_v1.1.md`) — BELUM.** Dynamic external plugins, lifecycle hooks, Markdown custom commands, `/reload`, `self_source_dir`, dan `/rebuild` belum diimplementasikan. `Plan.md`/`Plan_v1.1.md` adalah dokumen historis/rencana; perilaku aktual didokumentasikan di `ARCHITECTURE.md` dan `README.md`.
 
-- Fase 1: `cmd/apollo/main.go`, `internal/config/config.go`, `internal/config/config_test.go`, `internal/db/db.go`, `internal/db/db_test.go`, `go.mod`, `go.sum`, `Makefile`, `.gitignore`.
-- Fase 2: `internal/prompt/prompt.go`, `internal/prompt/skills.go`, `internal/prompt/init.go`, `internal/prompt/prompt_test.go`.
-- Fase 3: `internal/provider/{types,registry,openai,anthropic,normalize,retry,tokens}.go`, `internal/provider/provider_test.go`.
-- Fase 4: `internal/tools/{types,boundary,read_file,write_file,edit_file,search,load_skill}.go`, `internal/tools/tools_test.go`.
-- Fase 5: `internal/tools/bash.go`.
-- Fase 6: `internal/mcp/{types,client}.go`, `internal/mcp/mcp_test.go`, `internal/tools/task.go`, `internal/tools/task_test.go`.
-- Fase 7: `internal/agent/{loop,queue,context_manager}.go`, `internal/agent/agent_test.go`.
-- Fase 8: `internal/tui/{types,styles,autocomplete,model,runner}.go`, `internal/tui/tui_test.go`, `internal/tui/runner_test.go`; penyesuaian `internal/agent/loop.go`.
-- Fase 9: `internal/tui/commands.go`, `internal/tui/commands_test.go`; perubahan `internal/tui/model.go`, `internal/tui/types.go`, `internal/agent/loop.go`.
-- Fase 10: `cmd/apollo/main.go` (implementasi penuh), `cmd/apollo/main_test.go` (baru; headless/pipe, `--continue`, `--session`, validasi flag, adapter provider-backed), `internal/tui/commands.go` (tambah `Model.LoadSession` untuk resume sesi dari CLI).
-- Perbaikan UX TUI: `internal/tui/model.go` (fix Enter vs Ctrl+M, Ctrl+P, autocomplete exact-match, textarea prompt tunggal, picker scrollable + kursor model aktif + PgUp/PgDown/Home/End, spinner loading, label model, thinking expand/collapse, layout prompt/status penuh), `internal/tui/styles.go` (fixed dark glamour style, LoadingStyle), `internal/tui/commands.go` (`/help` Ctrl+P, label model saat load session), `internal/tui/types.go` (komentar + spinnerTickMsg), `internal/tui/input_test.go` (baru), `internal/tui/tui_test.go`, `internal/tui/runner_test.go`, `internal/tui/commands_test.go`, `cmd/apollo/main.go` (`buildModelOptions` terurut), `cmd/apollo/main_test.go`.
+## Catatan Historis v1.0 (fase 1–10)
 
-## Catatan
+Catatan berikut mendokumentasikan penyelesaian awal v1.0. Beberapa catatan "belum" di versi lama sudah usang dan telah dikoreksi di bawah:
 
-- Verifikasi penutupan Fase 10: `CGO_ENABLED=0 go build ./...` exit 0, `go vet ./...` exit 0, `CGO_ENABLED=0 go test -count=1 ./...` lulus semua paket (termasuk test entrypoint CLI baru), `go test -race -count=1 ./internal/agent/ ./internal/tui/` lulus tanpa race. `make install` membangun dan memasang `~/.local/bin/apollo`; `apollo --version` → `apollo 1.0.0`.
-- `ARCHITECTURE.md` sudah diperbarui sesuai kondisi Fase 10 selesai.
-- Catatan lingkungan: cache Go di `~/.cache/go-build` pernah dibersihkan karena disk `/home` penuh; verifikasi bisa memakai `GOCACHE=/tmp/apollo-gocache` bila perlu.
-- Langkah berikutnya sesuai `Plan_v1.1.md`: Fase 11 (dynamic plugin, lifecycle hook, Markdown custom command, `/reload`). Pastikan safety checkpoint v1.0 (commit git baseline) sebelum mulai.
+- **Fase 1** — `internal/config`, `internal/db`, `cmd/apollo`: config `0600` + direktori `0700`, ekspansi env di memori, `compact_model`/`subagent_model` (string atau map `provider/model`), provider/thinking profile, SQLite (`sessions`, `messages`, `pins`, `file_snapshots`, `session_state`).
+- **Fase 2** — `internal/prompt`: instruksi global/proyek (`AGENT.md`/`CLAUDE.md`/`CRUSH.md`), prompt cacheable/dynamic suffix + `/pin`, skill progressive disclosure, project scanner + `/init`.
+- **Fase 3** — `internal/provider`: streaming OpenAI (`/chat/completions` & `/responses`) + Anthropic (`/messages`, extended thinking, prompt caching), normalisasi lintas vendor, thinking detect/override, token counter, retry/backoff, `BuildFromConfig`, router dan ledger (ditambahkan di P1).
+- **Fase 4–5** — `internal/tools`: read/write/edit (exact single-match, unified diff, atomic write, per-file mutex, snapshot), grep/glob (rg + fallback), load_skill, bash process group + timeout 30s/maks 120s + head/tail 300 baris, permission engine 4 mode. (Kebijakan shell aktual: Plan menolak bash, Normal/YOLO selalu minta approval, Admin tanpa approval; lihat `ARCHITECTURE.md`.)
+- **Fase 6** — `internal/mcp` + `task`: MCP client lazy stdio/HTTP, schema stripping, dan sub-agent. (Catatan lama "MCP belum didaftarkan" sudah tidak berlaku: tool `mcp` terdaftar lewat `tools.NewDefaultPhase6WithMCPRegistry` di CLI dan bisa diperiksa dengan `/mcp`.)
+- **Fase 7** — `internal/agent`: agentic loop, eksekusi tool paralel, prompt queue, pembatalan, pruning, compaction 5 bagian + pin, auto-compact 80%, persistensi SQLite. Read dedup kini session-scoped lintas turn (P2-01) dan verification/limits/diagnostics ditambahkan di P1–P2.
+- **Fase 8–9** — `internal/tui`: TUI alternate screen, picker, shortcut (`Ctrl+P` untuk model picker karena Enter = `Ctrl+M`), approval queue, prompt queue, slash commands lengkap termasuk `/mcp`, `/usage`, `/undo`, `/think`, `/sessions`, `/new`, `/export`.
+- **Fase 10** — `cmd/apollo`: flag `-p`, positional prompt, stdin pipe, `--continue`, `--session`, `--mode`, `--json`, `--debug-log`, `--version`, `--help`; wiring provider/router/MCP/tools/prompt/agent/TUI/headless.
 
-## Handoff Prompt Fase 11
+## Verifikasi
 
-```text
-Baca @ARCHITECTURE.md, @BUILD_PROGRESS.md, dan @Plan_v1.1.md. Proyek v1.0 (Fase 1–10) sudah stabil dan binary apollo terpasang di ~/.local/bin/apollo. Kerjakan FASE 11 sampai tuntas sesuai seluruh aturan di @Plan_v1.1.md (dynamic external plugins, lifecycle hooks, Markdown custom commands, /reload), verifikasi `CGO_ENABLED=0 go build ./...`, `go vet ./...`, dan `CGO_ENABLED=0 go test -count=1 ./...`, lalu perbarui @ARCHITECTURE.md dan @BUILD_PROGRESS.md. Jangan kerjakan Fase 12.
+Lihat `ROADMAP-PROGRESS.md` bagian "Verifikasi standar". Ringkasnya:
+
+```bash
+GOCACHE=/tmp/opencode/apollo-gocache GOTMPDIR=/tmp/opencode CGO_ENABLED=0 go test -count=1 ./...
+go vet ./...
+GOCACHE=/tmp/opencode/apollo-gocache-race GOTMPDIR=/tmp/opencode CGO_ENABLED=1 go test -race -count=1 ./internal/<pkg>/
+make install   # bila perubahan menyentuh CLI/TUI
 ```
+
+## Handoff
+
+Gunakan `ROADMAP-PROGRESS.md` sebagai sumber utama status task/commit. Jangan mulai Fase 11/12 sebelum P3 selesai dan roadmap menandai fase berikutnya.
