@@ -48,7 +48,7 @@ Source audit: `/home/nihongo/.opencode/plan/apollo-production-audit-roadmap.md`
   - Scope: session meter concurrency-safe (`Record`, `Reserve`, `Remaining`) dengan atribusi main/turn/compaction/subagent/init; semua call lewat wrapper; cek budget atomik sebelum call + rekonsiliasi setelah usage aktual; semantics cache/write/reasoning tanpa double count; laporan lengkap di `/usage`/headless; opsi exemption/configurable untuk compaction.
   - Accept: usage child/compaction/init masuk total; budget menghentikan call berikutnya walau spend di subagent; reservasi concurrent tidak race; `/usage` cocok dengan recorded usage.
   - Test: fake provider deterministik multi-call, concurrency, boundary budget, fixture usage Anthropic/OpenAI.
-- [x] **APO-P1-03 — Subagent context, quality, mutation correctness** — 2027-01-02; pending commit; bounded child output, explicit empty-response error, provider/model split, and mutation propagation from actual tool results added.
+- [x] **APO-P1-03 — Subagent context, quality, mutation correctness** — 2027-01-02; `11dc329` plus budget fixes; bounded child output/context/tokens, explicit empty-response error, router provider/model, and mutation propagation.
   - Scope: child turn lewat context-budget + router (bounded iteration/token cap); return usage; inherit/config thinking + output limit; output kosong jadi error/warning eksplisit; `Mutated` dari hasil tool aktual; pertahankan explore read-only.
   - Accept: usage child terhitung; output besar tidak melewati budget; empty response error eksplisit; explore tidak memicu verification; child cross-provider jalan.
   - Test: fake runner multi-iterasi, budget, empty response, mutation flag, explore, integrasi verification.
@@ -60,7 +60,7 @@ Source audit: `/home/nihongo/.opencode/plan/apollo-production-audit-roadmap.md`
   - Scope: `Cmd.WaitDelay`, tutup/abaikan pipe saat cancel, process-group kill juga di MCP Close, bounded wait fallback, output timeout best-effort.
   - Accept: `setsid`/background child yang pegang stdout kembali dalam waktu terbatas; tidak ada orphan process group; MCP Close membunuh child; output normal tidak berubah.
   - Test: proses Unix dengan marker/ps (skip OS unsupported), unit test konfigurasi WaitDelay.
-- [~] **APO-P1-06 — MCP safety, output bounds, approval transparency** — Bagian keamanan operasional blocked; bagian batas ukuran/output dapat dikerjakan. Tidak boleh ditandai selesai penuh.
+- [~] **APO-P1-06 — MCP safety, output bounds, approval transparency** — output/schema bounds dan process cleanup diperbaiki; approval trust classification dan secret-isolation audit masih blocked.
   - Scope: truncation token-aware + UTF-8 safe; cap jumlah tool/schema/description bytes; approval tampilkan argumen/preview ter-redaksi; klasifikasi server/tool trusted/untrusted dan approval eksplisit untuk side-effect untrusted walau YOLO (atau allowlist config); env minimal untuk stdio server tanpa provider keys; kill process group saat Close; stderr bounded + redacted; list-changed refresh atau dokumentasikan cache TTL.
   - Accept: response 4MB terpotong sesuai limit; approval redacted + wajib untuk untrusted side-effect; env child tanpa provider key; schema/tool count capped; close kill group; UTF-8 invalid fixed.
   - Test: response besar, non-ASCII, schema malformed, process tree, approval capture.
@@ -68,7 +68,7 @@ Source audit: `/home/nihongo/.opencode/plan/apollo-production-audit-roadmap.md`
   - Scope: encoding max token capability/config-aware (`max_completion_tokens` untuk official OpenAI reasoning bila perlu, tetap `max_tokens` untuk compatible provider); clamp thinking budget Anthropic ke min valid dan `max_output - reserved`; wire max_tokens hormati limit model/profile kecuali minimum API terdokumentasi; jangan naikkan diam-diam melebihi configured max tanpa justifikasi; usage sesuai semantics provider (fixture-tested, tanpa double count thinking/cache); replay reasoning item Responses API bila fixture/live butuh; capability fixture + klasifikasi error.
   - Accept: fixture test assert field wire eksak OpenAI chat/responses + Anthropic; thinking max tidak melebihi ceiling; total usage cocok fixture; test provider lama tetap lulus.
   - Test: httptest assert body request, unit budget/usage.
-- [ ] **APO-P1-08 — Prompt trust boundaries, caps, secret isolation**
+- [~] **APO-P1-08 — Prompt trust boundaries, caps, secret isolation** — default prompt cap ditambahkan; full trust-boundary/secret-isolation acceptance masih blocked.
   - Scope: terapkan `defaultMaxPromptChars` default (dengan opt-out unlimited eksplisit); cap deskripsi skill/index/resource; bound pembacaan instruction/skill sebelum parsing; trust tag jelas untuk konten repo/skill/tool/MCP; stop ancestor walk di boundary repo/home bila tanpa `.git` (atau configurable); pastikan secret tidak terekspos ke tool/subprocess; dokumentasikan prompt hierarchy bukan enforcement.
   - Accept: prompt default patuh cap; input skill/index/file raksasa bounded; parent non-git tidak memuat file tak terkait; injection test tidak bisa akses secret shell melewati policy.
   - Test: prompt/skill input raksasa, non-git dir, snapshot/token baseline, injection regression.

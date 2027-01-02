@@ -362,7 +362,7 @@ func (m *Model) sessionUsageTotals() usageTotals {
 		total.CacheReadTokens += u.CacheReadTokens
 		total.CacheWriteTokens += u.CacheWriteTokens
 	}
-	if total.total() == 0 && m.opts.Agent != nil {
+	if m.opts.Agent != nil {
 		a := m.opts.Agent.UsageTotals()
 		total = usageTotals{
 			InputTokens:      a.InputTokens,

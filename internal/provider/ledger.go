@@ -84,7 +84,10 @@ func Meter(p Provider, ledger *Ledger) Provider {
 	return &meteredProvider{Provider: p, ledger: ledger}
 }
 func (p *meteredProvider) ChatStream(ctx context.Context, req ChatRequest) (<-chan StreamEvent, error) {
-	reserved := EstimateRequestTokens(req) + max(0, req.MaxTokens)
+	if req.MaxTokens <= 0 {
+		req.MaxTokens = resolvedMaxTokens(req, 8192)
+	}
+	reserved := EstimateRequestTokens(req) + req.MaxTokens
 	if err := p.ledger.Reserve(reserved); err != nil {
 		return nil, err
 	}

@@ -252,9 +252,11 @@ func (t *TaskTool) Execute(ctx context.Context, sess *SessionContext, args json.
 	}
 
 	mutated := false
+	spent := 0
 	for iter := 1; iter <= maxIterations; iter++ {
 		if err := ctx.Err(); err != nil {
 			return ExecResult{
+				Mutated: mutated,
 				IsError: true,
 				Output:  fmt.Sprintf("sub-agent canceled at iteration %d: %v", iter, err),
 				Summary: fmt.Sprintf("Task (%s) canceled", subMode),
@@ -262,24 +264,28 @@ func (t *TaskTool) Execute(ctx context.Context, sess *SessionContext, args json.
 		}
 
 		resp, err := t.runner.RunTurn(ctx, SubagentTurnRequest{
-			Provider:     modelProvider(model),
-			Model:        modelName(model),
+			Model:        model,
 			SystemPrompt: sysPrompt,
 			Messages:     cloneMessages(msgs),
 			Tools:        allowedTools,
 		})
 		if err != nil {
 			return ExecResult{
+				Mutated: mutated,
 				IsError: true,
 				Output:  fmt.Sprintf("sub-agent failed at iteration %d: %v", iter, err),
 				Summary: fmt.Sprintf("Task (%s) error", subMode),
 			}, nil
 		}
+		spent += resp.Usage.Total()
+		if spent > 64000 {
+			return ExecResult{IsError: true, Mutated: mutated, Output: "sub-agent token cap exceeded (64000)"}, nil
+		}
 
 		if len(resp.ToolCalls) == 0 {
 			finalText := strings.TrimSpace(resp.Text)
 			if finalText == "" {
-				return ExecResult{IsError: true, Output: "sub-agent returned empty output", Summary: fmt.Sprintf("Task (%s) empty response", subMode)}, nil
+				return ExecResult{IsError: true, Mutated: mutated, Output: "sub-agent returned empty output", Summary: fmt.Sprintf("Task (%s) empty response", subMode)}, nil
 			}
 			finalText = LimitToolOutput(finalText, DefaultToolOutputTokenLimit)
 			return ExecResult{
@@ -304,26 +310,11 @@ func (t *TaskTool) Execute(ctx context.Context, sess *SessionContext, args json.
 	}
 
 	return ExecResult{
+		Mutated: mutated,
 		IsError: true,
 		Output:  fmt.Sprintf("sub-agent reached maximum iteration limit (%d) without a final response", maxIterations),
 		Summary: fmt.Sprintf("Task (%s) max %d iters", subMode, maxIterations),
 	}, nil
-}
-
-func modelProvider(model string) string {
-	parts := strings.SplitN(strings.TrimSpace(model), "/", 2)
-	if len(parts) == 2 {
-		return parts[0]
-	}
-	return ""
-}
-
-func modelName(model string) string {
-	parts := strings.SplitN(strings.TrimSpace(model), "/", 2)
-	if len(parts) == 2 {
-		return parts[1]
-	}
-	return strings.TrimSpace(model)
 }
 
 func newChildSubagentContext(parent *SessionContext) *SessionContext {

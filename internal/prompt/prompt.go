@@ -433,8 +433,12 @@ You are Apollo, a fast, surgical, and token-efficient software engineering assis
 	}
 
 	cacheable := strings.Join(parts, "\n\n")
-	if opts.MaxPromptChars > 0 && len(cacheable) > opts.MaxPromptChars {
-		cacheable = truncateChars(cacheable, opts.MaxPromptChars) + "\n\n[... system prompt truncated to configured character cap ...]"
+	maxPrompt := opts.MaxPromptChars
+	if maxPrompt == 0 {
+		maxPrompt = defaultMaxPromptChars
+	}
+	if maxPrompt > 0 && len(cacheable) > maxPrompt {
+		cacheable = truncateChars(cacheable, maxPrompt) + "\n\n[... system prompt truncated to configured character cap ...]"
 		truncated = true
 	}
 

@@ -21,7 +21,7 @@ func (ledgerProvider) ChatStream(context.Context, ChatRequest) (<-chan StreamEve
 func TestLedgerMeterRecordsAndAttributes(t *testing.T) {
 	l := NewLedger(100)
 	p := Meter(ledgerProvider{}, l)
-	stream, err := p.ChatStream(context.Background(), ChatRequest{Purpose: "subagent", Turn: 4, Model: "m"})
+	stream, err := p.ChatStream(context.Background(), ChatRequest{Purpose: "subagent", Turn: 4, Model: "m", MaxTokens: 10})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,7 +44,26 @@ func TestLedgerReservationsAreConcurrent(t *testing.T) {
 		go func() { defer wg.Done(); _ = l.Reserve(1) }()
 	}
 	wg.Wait()
-	if got := l.Remaining(); got < 0 || got > 10 {
+	if got := l.Remaining(); got != 0 {
 		t.Fatalf("remaining = %d", got)
+	}
+}
+
+func TestLedgerAuxiliaryCallsEnforceBudget(t *testing.T) {
+	l := NewLedger(20)
+	p := Meter(ledgerProvider{}, l)
+	for _, purpose := range []string{"main", "compaction", "subagent", "init"} {
+		stream, err := p.ChatStream(context.Background(), ChatRequest{Purpose: purpose, MaxTokens: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range stream {
+		}
+	}
+	if l.Totals().Total() != 20 || l.Remaining() != 0 || len(l.Entries()) != 4 {
+		t.Fatalf("totals=%+v entries=%+v", l.Totals(), l.Entries())
+	}
+	if _, err := p.ChatStream(context.Background(), ChatRequest{MaxTokens: 1}); err == nil {
+		t.Fatal("exhausted budget allowed call")
 	}
 }

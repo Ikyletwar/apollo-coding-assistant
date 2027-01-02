@@ -236,7 +236,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdinTTY bool, std
 		}
 	}
 	router := provider.NewRouter(provider.ModelRef{Provider: providerName, Model: model}, providers)
-	runner := &providerSubagentRunner{prov: prov, defaultModel: model, router: router}
+	runner := &providerSubagentRunner{prov: prov, defaultModel: model, router: router, cfg: cfg}
 	registry, err := tools.NewDefaultPhase6WithMCPRegistry(
 		boundary,
 		locks,
@@ -930,6 +930,7 @@ func (c providerCompactionCompleter) CompleteCompaction(ctx context.Context, mod
 // providerSubagentRunner executes one isolated sub-agent model turn using the
 // active provider and the requested subagent/default model.
 type providerSubagentRunner struct {
+	cfg          config.Config
 	router       *provider.Router
 	prov         provider.Provider
 	defaultModel string
@@ -951,14 +952,20 @@ func (r *providerSubagentRunner) RunTurn(ctx context.Context, req tools.Subagent
 	if prov == nil {
 		return tools.SubagentTurnResponse{}, fmt.Errorf("provider is not configured")
 	}
-	stream, err := prov.ChatStream(ctx, provider.ChatRequest{
-		Purpose:       "subagent",
-		Model:         model,
-		SystemPrefix:  req.SystemPrompt,
-		Messages:      req.Messages,
-		Tools:         req.Tools,
-		ThinkingLevel: provider.ThinkingNone,
-	})
+	request := provider.ChatRequest{
+		Purpose:         "subagent",
+		Model:           model,
+		SystemPrefix:    req.SystemPrompt,
+		Messages:        req.Messages,
+		Tools:           req.Tools,
+		ThinkingLevel:   provider.ThinkingNone,
+		MaxTokens:       r.cfg.EffectiveMaxOutputTokens(model, 8192),
+		ThinkingProfile: r.cfg.Models[model],
+	}
+	if estimate := provider.EstimateRequestTokens(request) + request.MaxTokens; estimate > r.cfg.EffectiveContextWindow(model, 0) {
+		return tools.SubagentTurnResponse{}, fmt.Errorf("sub-agent context window exceeded: %d tokens", estimate)
+	}
+	stream, err := prov.ChatStream(ctx, request)
 	if err != nil {
 		return tools.SubagentTurnResponse{}, err
 	}
