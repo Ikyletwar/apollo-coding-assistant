@@ -379,15 +379,36 @@ func Load() (Config, error) {
 	return LoadFile(filepath.Join(dir, "apollo", "config.json"))
 }
 
+// ensurePrivateDir creates dir when missing and restricts an existing
+// configuration directory to mode 0700. The current directory and filesystem
+// root are left untouched to avoid surprising chmod calls.
+func ensurePrivateDir(dir string) error {
+	dir = strings.TrimSpace(dir)
+	if dir == "" || dir == "." || dir == string(filepath.Separator) {
+		return nil
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		return err
+	}
+	if info.Mode().Perm() == 0700 {
+		return nil
+	}
+	return os.Chmod(dir, 0700)
+}
+
 // LoadFile loads path, creating a secure default on first use. Environment
 // variables in string values use os.ExpandEnv semantics; missing variables
 // expand to an empty string. Expansion is in memory only.
 func LoadFile(path string) (Config, error) {
+	if err := ensurePrivateDir(filepath.Dir(path)); err != nil {
+		return Config{}, fmt.Errorf("create configuration directory: %w", err)
+	}
 	data, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
-		if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-			return Config{}, fmt.Errorf("create configuration directory: %w", err)
-		}
 		f, createErr := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 		if createErr == nil {
 			_, writeErr := f.WriteString("{}\n")

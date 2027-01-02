@@ -325,7 +325,7 @@ func (t *GrepTool) walkGrep(ctx context.Context, searchRoot string, in grepArgs)
 					return filepath.SkipAll
 				}
 				if len(line) > 500 {
-					line = line[:497] + "..."
+					line = truncateUTF8Bytes(line, 497) + "..."
 				}
 				matches = append(matches, fmt.Sprintf("%s:%d:%s", relDisplay, idx+1, line))
 			}

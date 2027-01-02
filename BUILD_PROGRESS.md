@@ -1,6 +1,6 @@
 # Build Progress — Apollo
 
-Status aktual: **v1.0 (Fase 1–10) selesai**, hardening produksi **P0–P2 selesai**, dan polish **P3** sedang ditutup (lihat `ROADMAP-PROGRESS.md` untuk checklist, commit hash, dan handoff). Semua verifikasi standar: `CGO_ENABLED=0 go build ./...`, `go vet ./...`, `CGO_ENABLED=0 go test -count=1 ./...`, dan race test package terdampak lulus. Binary `apollo` terpasang via `make install` ke `~/.local/bin/apollo`.
+Status aktual: **v1.0 (Fase 1–10) selesai**, hardening produksi **P0–P2 selesai**, dan polish **P3 selesai** (lihat `ROADMAP-PROGRESS.md` untuk checklist, commit hash, dan handoff). Semua verifikasi standar: `CGO_ENABLED=0 go build ./...`, `go vet ./...`, `CGO_ENABLED=0 go test -count=1 ./...`, dan race test package terdampak lulus. Binary `apollo` terpasang via `make install` ke `~/.local/bin/apollo`.
 
 ## Status Fase Saat Ini
 
@@ -8,7 +8,7 @@ Status aktual: **v1.0 (Fase 1–10) selesai**, hardening produksi **P0–P2 sele
 - **P0 — Production safety/correctness blockers — DONE (6/6).** Detail dan commit ada di `ROADMAP-PROGRESS.md`.
 - **P1 — Production hardening — DONE (8/8).** Dynamic model router, shared usage/budget ledger, subagent bounds/mutation, timeout/retry de-amplification, bounded subprocess shutdown (bash + MCP), MCP safety/caps/approval transparency, provider wire compatibility/usage, prompt trust/caps/secret isolation.
 - **P2 — Quality, efficiency, operational robustness — DONE (5/5).** Session-lifetime read dedup, canonical parallel conflict keys, atomic/locked undo with rollback and scope notice, prompt/compaction efficiency + benchmarks (`BENCHMARKS.md`), structured diagnostics + redacted debug log + provider error classes.
-- **P3 — Polish and documentation — ACTIVE.** APO-P3-01 reconciles docs with actual code/tests; APO-P3-02 closes minor truncation/UTF-8, dedup message, permission, and fuzz-test backlog.
+- **P3 — Polish and documentation — DONE (2/2).** APO-P3-01 reconciled docs with actual code/tests; APO-P3-02 fixed UTF-8-safe truncation (tools/MCP/SSE notifications), actual read-dedup range reporting, config directory/DB file permissions, and added fuzz tests for truncators/parsers.
 - **Fase 11–12 (`Plan_v1.1.md`) — BELUM.** Dynamic external plugins, lifecycle hooks, Markdown custom commands, `/reload`, `self_source_dir`, dan `/rebuild` belum diimplementasikan. `Plan.md`/`Plan_v1.1.md` adalah dokumen historis/rencana; perilaku aktual didokumentasikan di `ARCHITECTURE.md` dan `README.md`.
 
 ## Catatan Historis v1.0 (fase 1–10)

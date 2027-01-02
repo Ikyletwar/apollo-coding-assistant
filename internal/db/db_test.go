@@ -3,6 +3,7 @@ package db
 import (
 	"database/sql"
 	"errors"
+	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -291,5 +292,45 @@ INSERT INTO messages(session_id,turn,role,content) VALUES ('legacy',1,'user','ol
 	}
 	if _, err := store.GetSession("legacy"); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("legacy session remained after delete: %v", err)
+	}
+}
+
+func TestOpenRestrictsDatabaseFileMode(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "apollo")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "sessions.db")
+	if err := os.WriteFile(path, []byte{}, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0644); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0600 {
+		t.Fatalf("database file mode = %o, want 0600", info.Mode().Perm())
+	}
+
+	newPath := filepath.Join(t.TempDir(), "nested", "fresh.db")
+	s2, err := Open(newPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+	info, err = os.Stat(newPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0600 {
+		t.Fatalf("new database file mode = %o, want 0600", info.Mode().Perm())
 	}
 }

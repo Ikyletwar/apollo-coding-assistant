@@ -202,6 +202,10 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdinTTY bool, std
 		fmt.Fprintf(stderr, "apollo: create config directory: %v\n", err)
 		return 1
 	}
+	if err := os.Chmod(globalDir, 0700); err != nil {
+		fmt.Fprintf(stderr, "apollo: restrict config directory: %v\n", err)
+		return 1
+	}
 	storePath := filepath.Join(globalDir, "sessions.db")
 	store, err := db.Open(storePath)
 	if err != nil {
@@ -209,7 +213,6 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdinTTY bool, std
 		return 1
 	}
 	defer store.Close()
-	_ = os.Chmod(storePath, 0600)
 
 	sess, resumed, err := resolveSession(store, opts, headless, promptText)
 	if err != nil {

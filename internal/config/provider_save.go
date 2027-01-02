@@ -32,7 +32,7 @@ func SaveProvider(path, name string, provider Provider, activate bool, model str
 		return fmt.Errorf("config path must not be empty")
 	}
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	if err := ensurePrivateDir(dir); err != nil {
 		return fmt.Errorf("create config directory: %w", err)
 	}
 	raw := map[string]any{}

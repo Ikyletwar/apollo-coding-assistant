@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/apollo-cli/apollo/internal/redact"
 )
@@ -419,7 +420,11 @@ func (b *boundedRedactBuffer) Write(p []byte) (int, error) {
 	b.trunc = true
 	combined := append(append([]byte(nil), b.buf...), p...)
 	if len(combined) > maxMCPStderrBytes {
-		combined = combined[len(combined)-maxMCPStderrBytes:]
+		start := len(combined) - maxMCPStderrBytes
+		for start < len(combined) && !utf8.RuneStart(combined[start]) {
+			start++
+		}
+		combined = combined[start:]
 	}
 	b.buf = combined
 	return len(p), nil
@@ -1320,22 +1325,57 @@ func (s *serverSession) rpcHTTP(ctx context.Context, reqObj map[string]any) (jso
 		return nil, msg
 	}
 
-	payload := extractJSONPayload(respBytes)
-	if len(payload) == 0 {
+	payloads := extractJSONPayloads(respBytes)
+	if len(payloads) == 0 {
 		return nil, nil
 	}
-
-	var rpcResp struct {
-		Result json.RawMessage `json:"result"`
-		Error  *rpcError       `json:"error"`
+	expectedID, hasExpectedID := reqObj["id"].(int64)
+	var fallbackResult json.RawMessage
+	haveFallback := false
+	for _, payload := range payloads {
+		var msg struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+			Result json.RawMessage `json:"result"`
+			Error  *rpcError       `json:"error"`
+		}
+		if err := json.Unmarshal(payload, &msg); err != nil {
+			return nil, fmt.Errorf("decode mcp HTTP JSON: %w", err)
+		}
+		idAbsent := len(msg.ID) == 0 || string(msg.ID) == "null"
+		if msg.Method != "" {
+			// Server notifications may arrive before the response in the same
+			// SSE stream. Handle list_changed and ignore other notifications
+			// and server-initiated requests.
+			if idAbsent && msg.Method == "notifications/tools/list_changed" {
+				s.invalidateToolsCache()
+			}
+			continue
+		}
+		if !hasExpectedID {
+			if msg.Error != nil {
+				return nil, msg.Error
+			}
+			return msg.Result, nil
+		}
+		if id, ok := parseRPCID(msg.ID); ok && id == expectedID {
+			if msg.Error != nil {
+				return nil, msg.Error
+			}
+			return msg.Result, nil
+		}
+		if idAbsent {
+			fallbackResult = msg.Result
+			haveFallback = true
+		}
 	}
-	if err := json.Unmarshal(payload, &rpcResp); err != nil {
-		return nil, fmt.Errorf("decode mcp HTTP JSON: %w", err)
+	if haveFallback {
+		return fallbackResult, nil
 	}
-	if rpcResp.Error != nil {
-		return nil, rpcResp.Error
+	if !hasExpectedID {
+		return nil, nil
 	}
-	return rpcResp.Result, nil
+	return nil, fmt.Errorf("mcp HTTP response missing JSON-RPC response for id %d", expectedID)
 }
 
 func (s *serverSession) close() error {
@@ -1380,26 +1420,48 @@ func (s *serverSession) close() error {
 	return firstErr
 }
 
-// extractJSONPayload handles both plain JSON and SSE "data: {...}" responses
-// that Streamable HTTP MCP servers may return.
-func extractJSONPayload(raw []byte) []byte {
+// extractJSONPayloads handles both plain JSON and SSE responses that
+// Streamable HTTP MCP servers may return. SSE streams can contain multiple
+// JSON-RPC events, including notifications before the actual response.
+func extractJSONPayloads(raw []byte) [][]byte {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		return nil
 	}
 	if trimmed[0] == '{' || trimmed[0] == '[' {
-		return trimmed
+		return [][]byte{append([]byte(nil), trimmed...)}
+	}
+	var payloads [][]byte
+	var data [][]byte
+	flush := func() {
+		if len(data) == 0 {
+			return
+		}
+		joined := bytes.TrimSpace(bytes.Join(data, []byte("\n")))
+		data = nil
+		if len(joined) == 0 || bytes.Equal(joined, []byte("[DONE]")) {
+			return
+		}
+		payloads = append(payloads, append([]byte(nil), joined...))
 	}
 	for _, line := range bytes.Split(trimmed, []byte("\n")) {
 		l := bytes.TrimSpace(line)
+		if len(l) == 0 {
+			flush()
+			continue
+		}
 		if bytes.HasPrefix(l, []byte("data:")) {
-			data := bytes.TrimSpace(bytes.TrimPrefix(l, []byte("data:")))
-			if len(data) > 0 && !bytes.Equal(data, []byte("[DONE]")) {
-				return data
+			d := bytes.TrimSpace(l[len("data:"):])
+			if len(d) > 0 {
+				data = append(data, append([]byte(nil), d...))
 			}
 		}
 	}
-	return trimmed
+	flush()
+	if len(payloads) == 0 && !bytes.Contains(trimmed, []byte("data:")) {
+		return [][]byte{append([]byte(nil), trimmed...)}
+	}
+	return payloads
 }
 
 // StripSchema removes verbose documentation/metadata keys from a JSON Schema

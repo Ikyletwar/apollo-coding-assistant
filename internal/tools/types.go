@@ -71,6 +71,7 @@ type FileReadState struct {
 	Offset      int
 	Limit       int
 	LineCount   int
+	TotalLines  int
 }
 
 type readStateStore struct {

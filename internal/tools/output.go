@@ -2,6 +2,7 @@ package tools
 
 import (
 	"strings"
+	"unicode/utf8"
 
 	"github.com/apollo-cli/apollo/internal/provider"
 )
@@ -51,6 +52,22 @@ func LimitToolOutputWithStatus(output string, maxTokens int) (string, bool) {
 		tail = 0
 	}
 	return string(runes[:head]) + marker + string(runes[len(runes)-tail:]), true
+}
+
+// truncateUTF8Bytes returns the longest prefix of s that is at most maxBytes
+// bytes and does not split a UTF-8 rune.
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
 
 // FrameUntrustedToolOutput wraps tool, skill, file, or MCP content in explicit

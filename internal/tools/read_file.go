@@ -107,11 +107,15 @@ func (t *ReadFileTool) Execute(ctx context.Context, sess *SessionContext, args j
 		prev.Digest == digest &&
 		prev.Size == size &&
 		prev.ModTimeNano == modNano {
+		endLine := prev.Offset
+		if prev.LineCount > 0 {
+			endLine = prev.Offset + prev.LineCount - 1
+		}
 		msg := fmt.Sprintf("[Deduplicated read: %s lines %d-%d (%d total lines) unchanged since earlier read in this session.]",
-			relSlash, offset, minInt(offset+prev.LineCount-1, prev.LineCount), prev.LineCount)
+			relSlash, prev.Offset, endLine, prev.TotalLines)
 		return ExecResult{
 			Output:  msg,
-			Summary: fmt.Sprintf("Deduped %s (L%d)", relSlash, offset),
+			Summary: fmt.Sprintf("Deduped %s (L%d)", relSlash, prev.Offset),
 		}, nil
 	}
 
@@ -133,6 +137,7 @@ func (t *ReadFileTool) Execute(ctx context.Context, sess *SessionContext, args j
 			Offset:      offset,
 			Limit:       limit,
 			LineCount:   0,
+			TotalLines:  0,
 		})
 		return ExecResult{
 			Output:  fmt.Sprintf("%s (empty file, 0 lines)", relSlash),
@@ -167,7 +172,7 @@ func (t *ReadFileTool) Execute(ctx context.Context, sess *SessionContext, args j
 		lineNum := i + 1
 		lineText := lines[i]
 		if len(lineText) > maxLineChars {
-			lineText = lineText[:maxLineChars] + "... [line truncated]"
+			lineText = truncateUTF8Bytes(lineText, maxLineChars) + "... [line truncated]"
 			lineClipped = true
 		}
 		fmt.Fprintf(&b, "%d | %s\n", lineNum, lineText)
@@ -186,7 +191,8 @@ func (t *ReadFileTool) Execute(ctx context.Context, sess *SessionContext, args j
 		Digest:      digest,
 		Offset:      offset,
 		Limit:       limit,
-		LineCount:   totalLines,
+		LineCount:   endIdx - startIdx,
+		TotalLines:  totalLines,
 	})
 
 	truncationReason := ""

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/apollo-cli/apollo/internal/mcp"
 	"github.com/apollo-cli/apollo/internal/provider"
@@ -151,15 +150,7 @@ func boundedMCPArguments(raw json.RawMessage, maxBytes int) string {
 	}
 	const marker = "\n... [arguments truncated] ..."
 	if maxBytes <= len(marker) {
-		cut := text[:maxBytes]
-		for len(cut) > 0 && !utf8.ValidString(cut) {
-			cut = cut[:len(cut)-1]
-		}
-		return cut
+		return truncateUTF8Bytes(text, maxBytes)
 	}
-	cut := text[:maxBytes-len(marker)]
-	for len(cut) > 0 && !utf8.ValidString(cut) {
-		cut = cut[:len(cut)-1]
-	}
-	return cut + marker
+	return truncateUTF8Bytes(text, maxBytes-len(marker)) + marker
 }

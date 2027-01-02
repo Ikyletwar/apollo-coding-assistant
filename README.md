@@ -65,7 +65,7 @@ Headless flags: `-p <prompt>`, positional prompt, piped stdin context, `--contin
 
 ## Configuration
 
-Apollo reads `~/.config/apollo/config.json` (or `$XDG_CONFIG_HOME/apollo/config.json`). The CLI creates the configuration directory with mode `0700`; a missing config is created with mode `0600` and contents `{}`; the model catalog cache is written atomically with mode `0600`; the CLI opens `sessions.db` and sets it to `0600`. Environment references such as `"$OPENAI_API_KEY"` are expanded in memory only.
+Apollo reads `~/.config/apollo/config.json` (or `$XDG_CONFIG_HOME/apollo/config.json`). The configuration directory is created or tightened to mode `0700` (existing directories included); a missing config is created with mode `0600` and contents `{}`; the model catalog cache is written atomically with mode `0600`; `db.Open` creates/restricts the SQLite database file to `0600` before use. Environment references such as `"$OPENAI_API_KEY"` are expanded in memory only.
 
 Main config sections/fields:
 
@@ -75,7 +75,7 @@ Main config sections/fields:
 - `mcp_servers.<name>`: `type` (`stdio`/`http`), `command`/`args`/`env`/`pass_env`/`dir` or `url`/`headers`, `timeout_sec`, `connect_timeout_sec`, `disabled`, `max_desc_len`, `max_tools`, `max_schema_bytes`, `trusted`, `allowed_tools`
 - Runtime limits and safety: `max_iterations`, `max_tool_calls`, `max_parallel_tool_calls`, `max_output_tokens`, `context_window`, `run_timeout_sec`, `token_budget`, `permission_mode`, `verify_commands`, `verify_repair_attempts`
 
-MCP stdio servers receive a minimal environment (no provider API keys/secrets unless explicitly passed via `pass_env`/`env`); stderr is bounded and redacted; tool schemas/descriptions/tool counts are capped; `notifications/tools/list_changed` invalidates the stdio tool cache (HTTP cache TTL is 5 minutes).
+MCP stdio servers receive a minimal environment (no provider API keys/secrets unless explicitly passed via `pass_env`/`env`); stderr is bounded, UTF-8 safe, and redacted; tool schemas/descriptions/tool counts are capped; `notifications/tools/list_changed` invalidates the tool cache on stdio and in HTTP SSE responses (standalone HTTP push notifications are not received, so the HTTP cache TTL is 5 minutes).
 
 ## Verification and tests
 

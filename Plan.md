@@ -95,7 +95,7 @@ Bangun aplikasi CLI AI Agent Harness siap produksi (*production-ready*) bernama 
 
 ## PETA 10 FASE EKSEKUSI
 
-**Status aktual (2027-01-02):** Seluruh Fase 1–10 **DONE** dan seluruh hardening produksi P0–P2 **DONE**; P3 (polish/dokumentasi) ditutup di sesi ini. Catatan "belum" pada daftar di bawah adalah status historis saat rencana awal ditulis dan sudah dikoreksi oleh `README.md`/`ARCHITECTURE.md`/`ROADMAP-PROGRESS.md`. Verifikasi standar lulus: build, vet, full test, race package terdampak, dan `make install`.
+**Status aktual (2027-01-02):** Seluruh Fase 1–10 **DONE** dan seluruh hardening produksi P0–P3 **DONE**. Catatan "belum" pada daftar di bawah adalah status historis saat rencana awal ditulis dan sudah dikoreksi oleh `README.md`/`ARCHITECTURE.md`/`ROADMAP-PROGRESS.md`. Verifikasi standar lulus: build, vet, full test, race package terdampak, dan `make install`.
 
 - **FASE 1 — Fondasi Proyek, Config, & SQLite Store [DONE]:** `go.mod`, `Makefile`, `cmd/apollo`, `internal/config` (zero-config first run `0600`, direktori `0700`, `$ENV_VAR` expansion, custom providers, thinking profiles, `compact_model`, `subagent_model` string/map), `internal/db` (sessions, messages + metadata, pins, file_snapshots, session_state compaction), dan unit test.
 - **FASE 2 — System Prompt Hierarchy (`AGENT.md`), `SKILL.md` Loader, & `/init` Scanner [DONE]:** `internal/prompt` (global + proyek `AGENT.md`/`CLAUDE.md`/`CRUSH.md` dengan batas baca/budget/token cap default, `/pin` di suffix dinamis, progressive disclosure `SKILL.md`, scanner + generator `/init`). Handler `/init` konkret ada di `internal/tui/commands.go`.

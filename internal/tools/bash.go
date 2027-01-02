@@ -353,7 +353,7 @@ func formatBashOutput(raw string) (string, bool) {
 	truncated := outBufTruncated(raw)
 	for i := range lines {
 		if len(lines[i]) > maxBashLineChars {
-			lines[i] = lines[i][:maxBashLineChars] + "... [line truncated]"
+			lines[i] = truncateUTF8Bytes(lines[i], maxBashLineChars) + "... [line truncated]"
 			truncated = true
 		}
 	}
@@ -395,7 +395,7 @@ func outBufTruncated(raw string) bool {
 func summarizeCommand(cmdStr, relDir string) string {
 	shortCmd := strings.Join(strings.Fields(cmdStr), " ")
 	if len(shortCmd) > 60 {
-		shortCmd = shortCmd[:57] + "..."
+		shortCmd = truncateUTF8Bytes(shortCmd, 57) + "..."
 	}
 	if relDir == "" || relDir == "." {
 		return fmt.Sprintf("`%s`", shortCmd)
@@ -417,14 +417,14 @@ func (c *cappedBuffer) Write(p []byte) (int, error) {
 	if remaining > 0 {
 		if len(p) <= remaining {
 			_, _ = c.buf.Write(p)
-		} else {
-			_, _ = c.buf.Write(p[:remaining])
-			if !c.notice {
-				c.notice = true
-				_, _ = c.buf.WriteString("\n... [raw output byte cap reached]\n")
-			}
+			return len(p), nil
 		}
-	} else if !c.notice {
+		combined := append(append([]byte(nil), c.buf.Bytes()...), p...)
+		cut := truncateUTF8Bytes(string(combined), c.maxBytes)
+		c.buf.Reset()
+		_, _ = c.buf.WriteString(cut)
+	}
+	if !c.notice {
 		c.notice = true
 		_, _ = c.buf.WriteString("\n... [raw output byte cap reached]\n")
 	}

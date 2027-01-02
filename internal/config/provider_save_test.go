@@ -100,3 +100,24 @@ func TestSaveProviderRejectsInvalidInput(t *testing.T) {
 		}
 	}
 }
+
+func TestSaveProviderTightensExistingConfigDir(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "apollo")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "config.json")
+	if err := SaveProvider(path, "p", Provider{Type: "openai", BaseURL: "https://example.test"}, true, "m"); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0700 {
+		t.Fatalf("existing config dir mode = %o, want 0700", info.Mode().Perm())
+	}
+}

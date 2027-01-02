@@ -4,6 +4,9 @@ package db
 import (
 	"database/sql"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 
 	_ "modernc.org/sqlite"
 )
@@ -56,9 +59,36 @@ type Snapshot struct {
 	Content   []byte
 }
 
+// prepareDBFile creates the database file with restricted permissions before
+// SQLite opens it, and tightens an existing file back to mode 0600.
+func prepareDBFile(path string) error {
+	if path == "" || path == ":memory:" || strings.HasPrefix(path, "file:") {
+		return nil
+	}
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return fmt.Errorf("create database directory: %w", err)
+		}
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return fmt.Errorf("prepare database file: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close database file: %w", err)
+	}
+	if err := os.Chmod(path, 0600); err != nil {
+		return fmt.Errorf("restrict database file: %w", err)
+	}
+	return nil
+}
+
 // Open opens or creates a store at path. Use ":memory:" for an in-memory store.
 // A single connection keeps foreign key enforcement and in-memory databases consistent.
 func Open(path string) (*Store, error) {
+	if err := prepareDBFile(path); err != nil {
+		return nil, err
+	}
 	d, err := sql.Open("sqlite", path)
 	if err != nil {
 		return nil, err
