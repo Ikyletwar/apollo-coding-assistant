@@ -1,0 +1,112 @@
+# Apollo Roadmap Progress
+
+Last updated: 2026-01-02
+Repo baseline: `master` @ `0b76cc5` (working tree clean)
+Source audit: `/home/nihongo/.opencode/plan/apollo-production-audit-roadmap.md`
+
+## Aturan wajib untuk AI (hemat token)
+
+1. **Baca file ini dulu.** Jangan baca ulang seluruh audit roadmap kecuali detail
+   sebuah task kurang; baru buka section `APO-P*` terkait di file source audit.
+2. **Satu sesi chat = satu fase aktif.** Kerjakan hanya item di bagian
+   `Active Phase`. Jangan mulai fase berikutnya di sesi yang sama.
+3. **Urutan kerja:** ambil item `[ ]` pertama di Active Phase, ubah ke `[~]`,
+   implementasi + test, lalu ubah ke `[x]` dengan tanggal + commit hash + catatan
+   1 baris. Jika sesi berakhir sebelum selesai, biarkan `[~]` dan tulis sisa
+   pekerjaan secara spesifik di `Handoff for next session`.
+4. **Saat semua item Active Phase sudah `[x]`:** tandai fase itu `DONE`, pindahkan
+   `Active Phase` ke fase berikutnya di file ini, lalu **berhenti** (jangan
+   implementasi fase baru di sesi ini). Sesi berikutnya akan mulai dari fase itu.
+5. **Token discipline:** gunakan `grep`/`sed`/`read` terarah, jangan dump file
+   besar; jalankan test package terkait saat iterasi, full test sekali sebelum
+   commit; ringkasan akhir singkat; jangan tempel output test panjang.
+6. **Definition of done tiap task:** kode minimal sesuai pola repo, regression
+   test, tidak ada perubahan tak terkait, update file ini, commit + push ke
+   `origin master`. Jalankan `make install` jika perubahan menyentuh CLI/TUI.
+7. **Verifikasi standar:**
+   - `GOCACHE=/tmp/opencode/apollo-gocache GOTMPDIR=/tmp/opencode CGO_ENABLED=0 go test -count=1 ./...`
+   - `go vet ./...`
+   - race test untuk package yang berubah jika ada concurrency:
+     `CGO_ENABLED=1 GOCACHE=/tmp/opencode/apollo-gocache-race GOTMPDIR=/tmp/opencode go test -race -count=1 ./internal/<pkg>/`
+
+## Status fase
+
+| Fase | Status | Progress | Catatan |
+|---|---|---|---|
+| P0 — Production safety/correctness blockers | DONE | 6/6 | Selesai di `4983438`; lanjut hardening `/connect` + live catalog |
+| P1 — Production hardening | ACTIVE | 0/8 | Mulai dari APO-P1-01 |
+| P2 — Quality, efficiency, operational robustness | LOCKED | 0/5 | Jangan mulai sebelum P1 selesai |
+| P3 — Polish and documentation | LOCKED | 0/2 | Jangan mulai sebelum P2 selesai |
+
+## Active Phase: P1 — Production hardening
+
+- [ ] **APO-P1-01 — Dynamic model router (main, compaction, subagent, `/init`)**
+  - Scope: `ModelRef{Provider,Model}` + runtime router resolve saat call; adapters compaction/subagent/init pakai router; `SubagentTurnRequest` bawa provider/model & return usage; TUI `selectModel` update router atomik; dukung `compact_model`/`subagent_model` format `provider/model` atau map config; model unqualified tetap resolve ke active provider.
+  - Accept: switch provider A→B membuat call compaction/subagent/init berikutnya ke adapter B; failed switch mempertahankan state lama; kompatibilitas model ID unqualified.
+  - Test: fake provider A/B perekam request, TUI switch, compaction/subagent.
+- [ ] **APO-P1-02 — Shared usage/budget ledger termasuk auxiliary calls**
+  - Scope: session meter concurrency-safe (`Record`, `Reserve`, `Remaining`) dengan atribusi main/turn/compaction/subagent/init; semua call lewat wrapper; cek budget atomik sebelum call + rekonsiliasi setelah usage aktual; semantics cache/write/reasoning tanpa double count; laporan lengkap di `/usage`/headless; opsi exemption/configurable untuk compaction.
+  - Accept: usage child/compaction/init masuk total; budget menghentikan call berikutnya walau spend di subagent; reservasi concurrent tidak race; `/usage` cocok dengan recorded usage.
+  - Test: fake provider deterministik multi-call, concurrency, boundary budget, fixture usage Anthropic/OpenAI.
+- [ ] **APO-P1-03 — Subagent context, quality, mutation correctness**
+  - Scope: child turn lewat context-budget + router (bounded iteration/token cap); return usage; inherit/config thinking + output limit; output kosong jadi error/warning eksplisit; `Mutated` dari hasil tool aktual; pertahankan explore read-only.
+  - Accept: usage child terhitung; output besar tidak melewati budget; empty response error eksplisit; explore tidak memicu verification; child cross-provider jalan.
+  - Test: fake runner multi-iterasi, budget, empty response, mutation flag, explore, integrasi verification.
+- [ ] **APO-P1-04 — Network timeouts dan retry de-amplification**
+  - Scope: satu pemilik retry (utamakan HTTP provider; agent hanya recovery stream aman tanpa output dengan total attempt budget bersama); timeout connect/header/idle/run configurable dengan default aman; hormati `Retry-After` dan cap delay; jangan retry non-idempotent setelah partial/unknown; SSE idle watchdog.
+  - Accept: 503 persisten maksimal sejumlah configured attempts (bukan 12); response hang batal sesuai timeout; `Retry-After` dihormati; cancellation bersih.
+  - Test: httptest hitung attempt/hang body, stream retry agent, race.
+- [ ] **APO-P1-05 — Bounded subprocess shutdown (bash + MCP)**
+  - Scope: `Cmd.WaitDelay`, tutup/abaikan pipe saat cancel, process-group kill juga di MCP Close, bounded wait fallback, output timeout best-effort.
+  - Accept: `setsid`/background child yang pegang stdout kembali dalam waktu terbatas; tidak ada orphan process group; MCP Close membunuh child; output normal tidak berubah.
+  - Test: proses Unix dengan marker/ps (skip OS unsupported), unit test konfigurasi WaitDelay.
+- [ ] **APO-P1-06 — MCP safety, output bounds, approval transparency**
+  - Scope: truncation token-aware + UTF-8 safe; cap jumlah tool/schema/description bytes; approval tampilkan argumen/preview ter-redaksi; klasifikasi server/tool trusted/untrusted dan approval eksplisit untuk side-effect untrusted walau YOLO (atau allowlist config); env minimal untuk stdio server tanpa provider keys; kill process group saat Close; stderr bounded + redacted; list-changed refresh atau dokumentasikan cache TTL.
+  - Accept: response 4MB terpotong sesuai limit; approval redacted + wajib untuk untrusted side-effect; env child tanpa provider key; schema/tool count capped; close kill group; UTF-8 invalid fixed.
+  - Test: response besar, non-ASCII, schema malformed, process tree, approval capture.
+- [ ] **APO-P1-07 — Provider wire compatibility dan usage correctness**
+  - Scope: encoding max token capability/config-aware (`max_completion_tokens` untuk official OpenAI reasoning bila perlu, tetap `max_tokens` untuk compatible provider); clamp thinking budget Anthropic ke min valid dan `max_output - reserved`; wire max_tokens hormati limit model/profile kecuali minimum API terdokumentasi; jangan naikkan diam-diam melebihi configured max tanpa justifikasi; usage sesuai semantics provider (fixture-tested, tanpa double count thinking/cache); replay reasoning item Responses API bila fixture/live butuh; capability fixture + klasifikasi error.
+  - Accept: fixture test assert field wire eksak OpenAI chat/responses + Anthropic; thinking max tidak melebihi ceiling; total usage cocok fixture; test provider lama tetap lulus.
+  - Test: httptest assert body request, unit budget/usage.
+- [ ] **APO-P1-08 — Prompt trust boundaries, caps, secret isolation**
+  - Scope: terapkan `defaultMaxPromptChars` default (dengan opt-out unlimited eksplisit); cap deskripsi skill/index/resource; bound pembacaan instruction/skill sebelum parsing; trust tag jelas untuk konten repo/skill/tool/MCP; stop ancestor walk di boundary repo/home bila tanpa `.git` (atau configurable); pastikan secret tidak terekspos ke tool/subprocess; dokumentasikan prompt hierarchy bukan enforcement.
+  - Accept: prompt default patuh cap; input skill/index/file raksasa bounded; parent non-git tidak memuat file tak terkait; injection test tidak bisa akses secret shell melewati policy.
+  - Test: prompt/skill input raksasa, non-git dir, snapshot/token baseline, injection regression.
+
+## P2 — Quality, efficiency, operational robustness (LOCKED sampai P1 selesai)
+
+- [ ] **APO-P2-01 — Session-lifetime read deduplication**
+  - Simpan satu session-scoped tool context/read cache di Agent/runtime; snapshot turn/mode/approval tetap per call; invalidate saat write/edit; cek mtime/digest; reset saat session switch/new.
+  - Accept: read berulang lintas turn dedup; file berubah fresh; reset bersihkan cache. Test multi-turn fake provider + race.
+- [ ] **APO-P2-02 — Canonical parallel conflict keys + deterministic ordering**
+  - Resolve path via Boundary sebelum conflict key; kirim key kanonik ke scheduler; policy shell bersama; urutan deterministik untuk resource sama.
+  - Accept: relative/absolute/symlink alias diserialisasi sesuai urutan submit; path independen tetap paralel. Test scheduler barrier + alias + race.
+- [ ] **APO-P2-03 — Undo atomicity, locking, scope reporting**
+  - Lock file/koordinasi active run; backup-before-restore + rollback saat gagal atau laporan partial eksak; simpan snapshot sampai sukses; jelaskan batasan bash/luar project di `/undo`/docs.
+  - Accept: restore multi-file gagal rollback/partial eksak; `/undo` tidak race edit aktif; pesan scope bash jelas. Test fault injection file kedua, concurrent undo/write, mode/deletion/new-file.
+- [ ] **APO-P2-04 — Prompt/compaction efficiency cleanup**
+  - Pins hanya sekali (dynamic suffix atau summary, bukan keduanya); terapkan prompt cap; cap deskripsi/resource per-skill; benchmark fixture prompt/compaction; ukur output schema MCP; optimasi setelah pengukuran.
+  - Accept: pins muncul sekali; baseline prompt/tool bounded; benchmark terdokumentasi; constraint pinned tidak hilang. Test pins lintas compaction/resume, prompt cap, benchmark.
+- [ ] **APO-P2-05 — Observability, diagnostics, operational safeguards**
+  - Event/field diagnostik terstruktur (request id, generation, attempt, token estimasi/aktual, alasan truncation, sumber approval); optional debug log redacted; klasifikasi error provider; stderr MCP bounded; timing metric; default tanpa secret/konten tool.
+  - Accept: diagnostik menjelaskan retry/compaction/truncation tanpa bocorkan secret. Test redaction + snapshot event + smoke manual.
+
+## P3 — Polish and documentation (LOCKED sampai P2 selesai)
+
+- [ ] **APO-P3-01 — Documentation/claims reconciliation**
+  - Update `ARCHITECTURE.md`, `BUILD_PROGRESS.md`, `README.md`, `Plan*.md` agar sesuai perilaku aktual: MCP, shell policy, read-dedup, undo scope, verification semantics, retry/timeout config, test commands; hapus/tandai catatan lama sebagai historis.
+  - Accept: tidak ada klaim kontradiktif; docs cocok dengan kode/test.
+- [ ] **APO-P3-02 — Minor correctness/polish backlog**
+  - Truncation UTF-8-safe + notifications di MCP; pesan dedup range aktual di `read_file` saat limit < total; summary byte/rune safety di bash; permission dir config existing + file DB restricted; fuzz parser/truncator.
+  - Accept: truncation non-ASCII valid UTF-8; tidak ada kejutan path/permission. Test fuzz/unit.
+
+## Handoff for next session
+
+- Current active task: **APO-P1-01** (belum dimulai; mulai dari sini).
+- Jangan kerjakan P2/P3 di sesi yang sama dengan P1.
+- Setelah tiap task selesai: update checkbox + tulis commit hash + catatan singkat di bawah ini.
+- Setelah seluruh P1 selesai: ubah status P1 menjadi `DONE`, set `Active Phase: P2`, lalu berhenti.
+
+## Session log (ringkas, terbaru di atas)
+
+- 2026-01-02 — P0 selesai (`4983438`) + `/connect` auto-detect/live catalog + `/model` grouped search (`0b76cc5`). Working tree clean. Next: mulai P1-01.
