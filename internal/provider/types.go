@@ -25,6 +25,7 @@ type Router struct {
 	mu        sync.RWMutex
 	active    ModelRef
 	providers map[string]Provider
+	ledger    *Ledger
 }
 
 func NewRouter(active ModelRef, providers map[string]Provider) *Router {
@@ -45,7 +46,7 @@ func (r *Router) Set(ref ModelRef, prov Provider) error {
 	if name == "" {
 		name = strings.TrimSpace(r.active.Provider)
 	}
-	r.providers[name] = prov
+	r.providers[name] = Meter(prov, r.ledger)
 	r.active = ModelRef{Provider: name, Model: strings.TrimSpace(ref.Model)}
 	return nil
 }
@@ -77,6 +78,15 @@ func (r *Router) Resolve(ref ModelRef) (Provider, ModelRef, error) {
 }
 
 func (r *Router) Active() ModelRef { r.mu.RLock(); defer r.mu.RUnlock(); return r.active }
+
+func (r *Router) SetLedger(ledger *Ledger) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.ledger = ledger
+	for name, p := range r.providers {
+		r.providers[name] = Meter(p, ledger)
+	}
+}
 
 // Vendor identifies the wire protocol family of a provider.
 type Vendor string
@@ -160,11 +170,13 @@ type Usage struct {
 
 // Total returns combined input, output, and reasoning tokens.
 func (u Usage) Total() int {
-	return u.InputTokens + u.OutputTokens + u.ReasoningTokens
+	return u.InputTokens + u.OutputTokens + u.ReasoningTokens + u.CacheReadTokens + u.CacheWriteTokens
 }
 
 // ChatRequest configures a single streaming inference call.
 type ChatRequest struct {
+	Purpose         string
+	Turn            int64
 	Model           string
 	SystemPrefix    string // Cacheable static system prompt prefix
 	SystemSuffix    string // Dynamic system prompt suffix (e.g., /pin context)

@@ -914,7 +914,7 @@ func (c providerCompactionCompleter) CompleteCompaction(ctx context.Context, mod
 		if err != nil {
 			return "", err
 		}
-		return collectCompletion(ctx, prov, provider.ChatRequest{Model: ref.Model, SystemPrefix: systemPrompt, Messages: []provider.Message{{Role: provider.RoleUser, Content: transcript}}, ThinkingLevel: provider.ThinkingNone})
+		return collectCompletion(ctx, prov, provider.ChatRequest{Purpose: "compaction", Model: ref.Model, SystemPrefix: systemPrompt, Messages: []provider.Message{{Role: provider.RoleUser, Content: transcript}}, ThinkingLevel: provider.ThinkingNone})
 	}
 	if strings.TrimSpace(model) == "" {
 		model = c.defaultModel
@@ -952,6 +952,7 @@ func (r *providerSubagentRunner) RunTurn(ctx context.Context, req tools.Subagent
 		return tools.SubagentTurnResponse{}, fmt.Errorf("provider is not configured")
 	}
 	stream, err := prov.ChatStream(ctx, provider.ChatRequest{
+		Purpose:       "subagent",
 		Model:         model,
 		SystemPrefix:  req.SystemPrompt,
 		Messages:      req.Messages,

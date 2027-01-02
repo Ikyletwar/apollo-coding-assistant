@@ -2,7 +2,6 @@ package provider
 
 import (
 	"math"
-	"strings"
 )
 
 const charsPerCodeToken = 3.5
@@ -69,20 +68,8 @@ type HybridTokenCounter struct {
 // estimation for missing counters.
 func (c *HybridTokenCounter) Record(req ChatRequest, assistantOutput string, thinkingOutput string, actual *Usage) Usage {
 	var u Usage
-	if actual != nil && (actual.InputTokens > 0 || actual.OutputTokens > 0 || actual.ReasoningTokens > 0 || actual.CacheReadTokens > 0) {
+	if actual != nil {
 		u = *actual
-		if u.InputTokens == 0 {
-			u.InputTokens = EstimateRequestTokens(req)
-			u.Estimated = true
-		}
-		if u.OutputTokens == 0 && strings.TrimSpace(assistantOutput) != "" {
-			u.OutputTokens = EstimateTokens(assistantOutput)
-			u.Estimated = true
-		}
-		if u.ReasoningTokens == 0 && strings.TrimSpace(thinkingOutput) != "" {
-			u.ReasoningTokens = EstimateTokens(thinkingOutput)
-			u.Estimated = true
-		}
 	} else {
 		u = Usage{
 			InputTokens:     EstimateRequestTokens(req),

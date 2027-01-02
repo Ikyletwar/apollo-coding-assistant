@@ -39,7 +39,7 @@ func DetectThinkingCapabilities(model string, profile config.ThinkingProfile) []
 		strings.Contains(m, "claude-opus-5"),
 		strings.Contains(m, "claude-sonnet-5"),
 		strings.Contains(m, "claude-haiku-5"),
-		strings.Contains(m, "claude-5"): 
+		strings.Contains(m, "claude-5"):
 		return []ThinkingLevel{ThinkingNone, ThinkingLow, ThinkingMedium, ThinkingHigh, ThinkingMax}
 	case strings.HasPrefix(m, "o1"),
 		strings.HasPrefix(m, "o3"),

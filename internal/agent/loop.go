@@ -17,6 +17,7 @@ import (
 type Config struct {
 	Provider         provider.Provider
 	Router           *provider.Router
+	Ledger           *provider.Ledger
 	Registry         *tools.Registry
 	Boundary         *tools.Boundary
 	Locks            *tools.FileLockMap
@@ -90,6 +91,17 @@ type Agent struct {
 }
 
 func New(cfg Config) *Agent {
+	if cfg.Ledger == nil {
+		budget := cfg.TokenBudget
+		if budget <= 0 {
+			budget = cfg.AppConfig.TokenBudget
+		}
+		cfg.Ledger = provider.NewLedger(budget)
+	}
+	cfg.Provider = provider.Meter(cfg.Provider, cfg.Ledger)
+	if cfg.Router != nil {
+		cfg.Router.SetLedger(cfg.Ledger)
+	}
 	mode := cfg.PermissionMode
 	if mode == "" {
 		mode = tools.ModeNormal
@@ -228,7 +240,7 @@ func (a *Agent) SetProvider(p provider.Provider) {
 		return
 	}
 	a.mu.Lock()
-	a.cfg.Provider = p
+	a.cfg.Provider = provider.Meter(p, a.cfg.Ledger)
 	a.mu.Unlock()
 }
 
@@ -257,7 +269,7 @@ func (a *Agent) SelectModel(ref provider.ModelRef, p provider.Provider) error {
 			return err
 		}
 	}
-	a.cfg.Provider, a.cfg.ActiveModel = p, ref.Model
+	a.cfg.Provider, a.cfg.ActiveModel = provider.Meter(p, a.cfg.Ledger), ref.Model
 	reg, subagentModel := a.cfg.Registry, a.cfg.AppConfig.SubagentModel
 	a.mu.Unlock()
 	if reg != nil {
@@ -327,6 +339,7 @@ func (a *Agent) NewSession(sessionID string) {
 	a.pins = nil
 	a.turnCounter = 0
 	a.tokenCounter = provider.HybridTokenCounter{}
+	a.cfg.Ledger.Reset()
 	a.lastPersistID = 0
 	a.lastVerification = nil
 	a.mu.Unlock()
@@ -349,6 +362,7 @@ func (a *Agent) RestoreSession(sessionID string, messages []provider.Message, pi
 	a.pins = append([]string(nil), pins...)
 	a.turnCounter = nextTurn
 	a.tokenCounter = provider.HybridTokenCounter{}
+	a.cfg.Ledger.Reset()
 	a.lastPersistID = lastPersistID
 	a.lastVerification = nil
 	a.mu.Unlock()
@@ -367,6 +381,9 @@ func (a *Agent) ContextUsed() int {
 func (a *Agent) UsageTotals() provider.Usage {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.cfg.Ledger != nil {
+		return a.cfg.Ledger.Totals()
+	}
 	return provider.Usage{
 		InputTokens:      a.tokenCounter.TotalInput,
 		OutputTokens:     a.tokenCounter.TotalOutput,
@@ -405,6 +422,7 @@ func (a *Agent) Complete(ctx context.Context, systemPrompt, userPrompt string) (
 		return "", fmt.Errorf("provider is not configured")
 	}
 	req := provider.ChatRequest{
+		Purpose:         "init",
 		Model:           model,
 		SystemPrefix:    systemPrompt,
 		Messages:        []provider.Message{{Role: provider.RoleUser, Content: userPrompt}},
@@ -810,7 +828,7 @@ func (a *Agent) Run(ctx context.Context, userPrompt string, onEvent func(Event))
 		lastUsed := a.tokenCounter.LastContextUsed
 		cm := a.cfg.ContextManager
 		currentMsgs := append([]provider.Message(nil), a.messages...)
-		usageTotals := a.tokenCounter
+		usageTotals := a.cfg.Ledger.Totals()
 		appCfg := a.cfg.AppConfig
 		router := a.cfg.Router
 		a.mu.Unlock()
@@ -825,7 +843,7 @@ func (a *Agent) Run(ctx context.Context, userPrompt string, onEvent func(Event))
 		}
 
 		if tokenBudget > 0 {
-			usedTotal := usageTotals.TotalInput + usageTotals.TotalOutput + usageTotals.TotalReasoning + usageTotals.TotalCacheRead + usageTotals.TotalCacheWrite
+			usedTotal := usageTotals.Total()
 			if usedTotal >= tokenBudget {
 				err := fmt.Errorf("token budget exceeded (%d/%d tokens)", usedTotal, tokenBudget)
 				emit(Event{Type: EventError, Err: err})

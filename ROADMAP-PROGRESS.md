@@ -40,11 +40,11 @@ Source audit: `/home/nihongo/.opencode/plan/apollo-production-audit-roadmap.md`
 
 ## Active Phase: P1 — Production hardening
 
-- [x] **APO-P1-01 — Dynamic model router (main, compaction, subagent, `/init`)** — 2027-01-02; pending commit; runtime router resolves main/compaction/subagent/init calls, supports provider/model overrides, and atomically switches TUI model state.
+- [x] **APO-P1-01 — Dynamic model router (main, compaction, subagent, `/init`)** — 2027-01-02; `5e262aa`; runtime router resolves main/compaction/subagent/init calls, supports provider/model overrides, and atomically switches TUI model state.
   - Scope: `ModelRef{Provider,Model}` + runtime router resolve saat call; adapters compaction/subagent/init pakai router; `SubagentTurnRequest` bawa provider/model & return usage; TUI `selectModel` update router atomik; dukung `compact_model`/`subagent_model` format `provider/model` atau map config; model unqualified tetap resolve ke active provider.
   - Accept: switch provider A→B membuat call compaction/subagent/init berikutnya ke adapter B; failed switch mempertahankan state lama; kompatibilitas model ID unqualified.
   - Test: fake provider A/B perekam request, TUI switch, compaction/subagent.
-- [ ] **APO-P1-02 — Shared usage/budget ledger termasuk auxiliary calls**
+- [x] **APO-P1-02 — Shared usage/budget ledger termasuk auxiliary calls** — 2027-01-02; pending commit; concurrency-safe ledger, atomic reservations, provider metering, and purpose/turn attribution added.
   - Scope: session meter concurrency-safe (`Record`, `Reserve`, `Remaining`) dengan atribusi main/turn/compaction/subagent/init; semua call lewat wrapper; cek budget atomik sebelum call + rekonsiliasi setelah usage aktual; semantics cache/write/reasoning tanpa double count; laporan lengkap di `/usage`/headless; opsi exemption/configurable untuk compaction.
   - Accept: usage child/compaction/init masuk total; budget menghentikan call berikutnya walau spend di subagent; reservasi concurrent tidak race; `/usage` cocok dengan recorded usage.
   - Test: fake provider deterministik multi-call, concurrency, boundary budget, fixture usage Anthropic/OpenAI.
@@ -102,10 +102,10 @@ Source audit: `/home/nihongo/.opencode/plan/apollo-production-audit-roadmap.md`
 
 ## Handoff for next session
 
-- Current active task: **APO-P1-01** (WIP, belum commit/push).
+- Current active task: **APO-P1-03** (belum dimulai; P1-01 committed, P1-02 pending commit).
 - 2027-01-02: runtime router + atomic TUI adapter/model switch; compaction/subagent/init resolve router; model override map diterima; subagent response membawa usage. Full test, vet, race provider/agent/TUI, dan make install lulus sebelum tambahan regression test terakhir.
 - Full test/vet dan git diff --check lulus kembali setelah regression test terbaru.
-- Sisa P1-01: tambah regression TUI failed switch + /init lintas provider; tinjau provider/model parsing untuk model ID mengandung slash, unknown provider, dan config reload; verifikasi usage saat stream gagal; commit/push hanya setelah acceptance lengkap. P1-02 sampai P1-08 belum dimulai.
+- Full test/vet/race lulus setelah ledger. Sisa: commit/push P1-02; mulai P1-03 sesi berikutnya. P1-03 sampai P1-08 belum selesai.
 - Jangan kerjakan P2/P3 di sesi yang sama dengan P1.
 - Setelah tiap task selesai: update checkbox + tulis commit hash + catatan singkat di bawah ini.
 - Setelah seluruh P1 selesai: ubah status P1 menjadi `DONE`, set `Active Phase: P2`, lalu berhenti.
